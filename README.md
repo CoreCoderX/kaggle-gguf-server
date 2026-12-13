@@ -78,20 +78,27 @@ os.makedirs("/kaggle/temp/kat", exist_ok=True)
 url = ("https://huggingface.co/mradermacher/"
        "KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED-i1-GGUF/"
        "resolve/main/"
-       "KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED-i1-Q4_K_M.gguf")
+       "KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED.i1-Q4_K_M.gguf")
 
-subprocess.run(["curl", "-L", "--retry", "5", "-C", "-", "--progress-bar",
+subprocess.run(["curl", "-L", "-f", "--retry", "5", "-C", "-", "--progress-bar",
                 "-o", "/kaggle/temp/kat/kat-q4km.gguf", url], check=True)
 
-# sanity check: a 35B Q4_K_M is ~21.7 GB = 21713464000 bytes
+# sanity check: this file is exactly 21,713,464,000 bytes
 sz = os.path.getsize("/kaggle/temp/kat/kat-q4km.gguf")
-print(sz, "OK" if sz == 21713464000 else "WRONG - re-run, curl resumes")
+print(sz, "OK" if sz == 21713464000 else "WRONG - see note below")
 ```
+
+Note the `-f` flag: without it, an HTTP error writes a tiny error page into the
+`.gguf` file and the download looks like it "succeeded". Check the size, always.
+
+Filename gotcha: the repo is `...-ABLITERATED-i1-GGUF` but the **file** inside it
+is `...ABLITERATED.i1-Q4_K_M.gguf` - a dot before `i1`, not a hyphen. A wrong
+filename returns `404` with a 15-byte body, so the file ends up 15 bytes.
 
 How that URL is built, piece by piece:
 
 ```
-https://huggingface.co/mradermacher/KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED-i1-GGUF/resolve/main/KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED-i1-Q4_K_M.gguf
+https://huggingface.co/mradermacher/KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED-i1-GGUF/resolve/main/KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED.i1-Q4_K_M.gguf
                       |------------- user -------------||---------------- repo ----------------||------------------------------- file -------------------------------|
 ```
 
@@ -143,7 +150,7 @@ Every `<...>` has a real value from this setup. Substitute yours where different
 |---|---|---|
 | `<user>` | HuggingFace author | `mradermacher` |
 | `<repo>` | HuggingFace GGUF repo | `KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED-i1-GGUF` |
-| `<file>` | exact `.gguf` filename in the repo | `KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED-i1-Q4_K_M.gguf` |
+| `<file>` | exact `.gguf` filename in the repo | `KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED.i1-Q4_K_M.gguf` |
 | `<dataset-slug>` | Kaggle dataset folder under `/kaggle/input` | `kat-model` |
 | `<new-url>` | tunnel URL printed by `kat_setup.py` | `https://example-words-here.trycloudflare.com` |
 | model alias | name clients send in requests | `kat-coder-v2.5` |
