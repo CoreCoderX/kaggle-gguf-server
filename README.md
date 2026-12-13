@@ -1,0 +1,341 @@
+# kaggle-gguf-server
+
+Serve **any GGUF model** on a free Kaggle T4 x2 GPU and connect it to OpenCode,
+Claude Code, or any OpenAI-compatible client through a Cloudflare tunnel.
+
+One script, standard library only, no `pip install`. It handles the toolchain,
+GPU offload, verification and tunnel for you.
+
+```python
+!python kat_setup.py
+```
+
+This repo is model-agnostic: it works with any `.gguf`. The worked example
+throughout is a 35B-A3B MoE in Q4_K_M, but you only change the download URL and
+the `--alias`.
+
+---
+
+## What you get
+
+```
+OpenCode on your PC
+        |  HTTPS, Authorization: Bearer sk-local
+        v
+Cloudflare quick tunnel (https://xxx.trycloudflare.com)
+        v
+llama-server :8080  on  Kaggle T4 x2
+        v
+GGUF model, all layers on GPU, ~40-60 tok/s
+```
+
+---
+
+## Is one Python file enough?
+
+Yes. `kat_setup.py` is the whole server side:
+
+- downloads the llama.cpp CUDA build and its CUDA 12 runtime libraries
+- links them correctly and verifies the GPU backend before starting
+- finds the model, launches the server with all layers on both GPUs
+- confirms VRAM is really in use
+- starts the tunnel and prints the URL, model name and API key
+
+There are no extra packages to install. You copy one file into the notebook and
+run one command.
+
+What it cannot do for you (one-time manual steps, described below):
+
+1. Get the `.gguf` model into the session - either attach it as a private
+   Kaggle dataset, or download it into `/kaggle/temp` (both are supported).
+2. Set the notebook accelerator to **GPU T4 x2** and turn **Internet on**.
+3. Update your local OpenCode config with the printed URL.
+
+---
+
+## Before you start - checklist
+
+| Need | Notes |
+|---|---|
+| Kaggle account | Phone-verified, so GPU is enabled |
+| Kaggle GPU access | Notebook settings -> Accelerator -> **GPU T4 x2** |
+| Model file | A `.gguf` (Q4_K_M or smaller for 2 x T4) |
+| Local machine | OpenCode installed, plus PowerShell if on Windows |
+
+### Get the model into the session
+
+There are two ways. `kat_setup.py` finds either one automatically.
+
+**Option A - download it in the notebook (fastest to start, no upload).**
+
+This is the working example already used with this exact model:
+
+```python
+import os, subprocess
+
+os.makedirs("/kaggle/temp/kat", exist_ok=True)
+
+url = ("https://huggingface.co/mradermacher/"
+       "KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED-i1-GGUF/"
+       "resolve/main/"
+       "KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED-i1-Q4_K_M.gguf")
+
+subprocess.run(["curl", "-L", "--retry", "5", "-C", "-", "--progress-bar",
+                "-o", "/kaggle/temp/kat/kat-q4km.gguf", url], check=True)
+
+# sanity check: a 35B Q4_K_M is ~21.7 GB = 21713464000 bytes
+sz = os.path.getsize("/kaggle/temp/kat/kat-q4km.gguf")
+print(sz, "OK" if sz == 21713464000 else "WRONG - re-run, curl resumes")
+```
+
+How that URL is built, piece by piece:
+
+```
+https://huggingface.co/mradermacher/KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED-i1-GGUF/resolve/main/KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED-i1-Q4_K_M.gguf
+                      |------------- user -------------||---------------- repo ----------------||------------------------------- file -------------------------------|
+```
+
+- `user` = HuggingFace author (`mradermacher`)
+- `repo` = the GGUF repo (`...-i1-GGUF`)
+- `file` = the exact `.gguf` inside it; open the repo's **Files and versions**
+  tab to copy it. Quant suffixes such as `Q4_K_M` must match exactly.
+- Using a different model? Only those three parts change; `resolve/main` and the
+  rest of the URL stay the same.
+- `-C -` resumes a broken download; re-running the cell is safe.
+- Needs **Internet -> On** and HuggingFace reachable.
+- `/kaggle/temp` is wiped on every new session, so this re-downloads each time
+  (a 20 GB model takes a few minutes).
+- Always check the size with `ls -lh` before starting. A partial download loads
+  as a broken model.
+
+**Option B - upload it once as a private dataset (survives restarts).**
+
+1. Kaggle -> **Datasets** -> **New Dataset**.
+2. Upload `kat-q4km.gguf`.
+3. Visibility: **Private**.
+4. Create. Then in the notebook: **Add Input** -> your dataset.
+5. The file appears under `/kaggle/input/<dataset-slug>/`.
+
+Concrete example: if you name the dataset `kat-model`, the slug is `kat-model`
+and the path is:
+
+```
+/kaggle/input/kat-model/kat-q4km.gguf
+```
+
+The `<dataset-slug>` in the path is the dataset name as Kaggle shows it in the
+URL, usually your username plus the name, e.g. `sivap/kat-model` -> the mounted
+folder is just `kat-model`.
+
+- Attaches in seconds on every future session, no re-download.
+- Best when you plan to use the notebook more than once.
+
+Search order in `kat_setup.py`: `/kaggle/input/**/*.gguf` first, then
+`/kaggle/temp/**/*.gguf`. If both exist, the dataset copy wins.
+
+---
+
+### Placeholders used below
+
+Every `<...>` has a real value from this setup. Substitute yours where different.
+
+| Placeholder | Meaning | Value used here |
+|---|---|---|
+| `<user>` | HuggingFace author | `mradermacher` |
+| `<repo>` | HuggingFace GGUF repo | `KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED-i1-GGUF` |
+| `<file>` | exact `.gguf` filename in the repo | `KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED-i1-Q4_K_M.gguf` |
+| `<dataset-slug>` | Kaggle dataset folder under `/kaggle/input` | `kat-model` |
+| `<new-url>` | tunnel URL printed by `kat_setup.py` | `https://example-words-here.trycloudflare.com` |
+| model alias | name clients send in requests | `kat-coder-v2.5` |
+| API key | value of `--api-key` in the script | `sk-local` |
+
+---
+
+## One-time setup
+
+1. Create a Kaggle Notebook.
+2. **Settings -> Accelerator -> GPU T4 x2** (not a single T4 - the model will not
+   fit on one).
+3. **Settings -> Internet -> On** (needed for the downloads and the tunnel).
+4. Upload `kat_setup.py` into the notebook: drag it into `/kaggle/working`, or
+   paste it into a cell that begins with `%%writefile kat_setup.py`.
+
+---
+
+## Start
+
+In a notebook cell:
+
+```python
+!python kat_setup.py
+```
+
+What it does, in order:
+
+1. Downloads the **CUDA 12.8** llama.cpp build and its matching `cudart-...`
+   archive.
+2. Extracts both, locates the directory the CUDA runtime libraries landed in,
+   and puts it on `LD_LIBRARY_PATH`.
+3. Runs `ldd` and refuses to start if any CUDA library is still unresolved.
+4. Finds the `.gguf` (dataset under `/kaggle/input`, or a download in
+   `/kaggle/temp`).
+5. Launches `llama-server` with all layers on GPU, split across both T4s.
+6. Waits for `server is listening`, then checks that VRAM is actually in use.
+7. Starts a Cloudflare quick tunnel and prints the public URL.
+
+Expect **2-4 minutes**, mostly model loading. You are done when you see:
+
+```
+==================================================================
+READY
+==================================================================
+  base URL : https://something-words.trycloudflare.com/v1
+  model    : kat-coder-v2.5
+  api key  : sk-local
+==================================================================
+```
+
+### Useful flags
+
+```python
+!python kat_setup.py --status              # processes, GPU, log tail, tunnel URL
+!python kat_setup.py --stop                # stop server + tunnel
+!python kat_setup.py --ctx 16384           # smaller context (more headroom)
+!python kat_setup.py --no-kv-offload       # KV cache in RAM, for huge contexts
+!python kat_setup.py --model /kaggle/input/kat-model/kat-q4km.gguf
+!python kat_setup.py --model /kaggle/temp/kat/kat-q4km.gguf
+!python kat_setup.py --alias my-model      # if your client expects another name
+```
+
+---
+
+## Stop
+
+**Kaggle -> Session -> Stop Session** (top-right).
+
+This is the important one: GPU hours are consumed while the notebook runs,
+whether or not you are using it. Stop the session when you finish working.
+
+`!python kat_setup.py --stop` only stops the server and tunnel inside a running
+session. It does not stop the session or the GPU billing.
+
+---
+
+## Restart
+
+Every restart is the same three steps:
+
+| Step | Where | Do |
+|---|---|---|
+| 1 | Kaggle | Start Session |
+| 2 | Notebook cell | `!python kat_setup.py` |
+| 3 | Your PC | point OpenCode at the new URL |
+
+Quick tunnel URLs change on every restart. Use the helper with the URL the
+script printed:
+
+```powershell
+.\update-kat-url.ps1 https://example-words-here.trycloudflare.com
+```
+
+`example-words-here` is a placeholder. Each session prints a different random
+three-word name - paste whatever `READY` printed, with or without the trailing
+`/v1` (the script adds it).
+
+It rewrites `baseURL` in `~/.config/opencode/opencode.json`, backs up the old
+file, validates the JSON, and pings the tunnel.
+
+Prefer doing it manually? Edit the `kaggle-kat` provider:
+
+```json
+{
+  "providers": {
+    "kaggle-kat": {
+      "name": "Kaggle KAT",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://example-words-here.trycloudflare.com/v1",
+        "apiKey": "sk-local"
+      },
+      "models": {
+        "kat-coder-v2.5": {
+          "name": "KAT-Coder V2.5 abliterated Q4",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+          "limit": { "context": 131072, "output": 32768 },
+          "compatibility": { "maxTokensField": "max_tokens", "streamUsage": true }
+        }
+      }
+    }
+  }
+}
+```
+
+OpenCode reloads config live. No restart needed.
+
+### Verify before blaming OpenCode
+
+```powershell
+curl.exe -H "Authorization: Bearer sk-local" https://example-words-here.trycloudflare.com/v1/models
+```
+
+One JSON model list means the whole chain works.
+
+---
+
+## Troubleshooting
+
+First, always:
+
+```python
+!python kat_setup.py --status
+```
+
+| Symptom | Meaning | Action |
+|---|---|---|
+| `No GPU visible` | Accelerator not set | Settings -> GPU T4 x2, restart session |
+| `libggml-cuda.so missing` | CPU-only build | Delete `/kaggle/temp/llama` and re-run |
+| `CUDA backend still cannot load` | CUDA 12 libs absent | Check the cudart archive downloaded fully |
+| `server died` + `cudaMalloc failed` | Context too big for VRAM | `--ctx 16384` or `--no-kv-offload` |
+| VRAM 0 MiB while CPU is pegged | GPU backend not used | Re-run; the `ldd` line in the output says why |
+| `nvidia-smi` fine but ~0.5 tok/s | CPU inference | Same as above |
+| Tunnel URL `ENOTFOUND` | Session or tunnel died | Restart session, re-run the script |
+| Reply empty, only thinking | Reasoning model + small `max_tokens` | Raise the limit to 512 or more |
+| `401` or a JSON `error` field | Missing API key header | `Authorization: Bearer sk-local` |
+
+---
+
+## Limits (Kaggle, as observed on this account)
+
+| Limit | Value |
+|---|---|
+| Weekly GPU quota | **30 GPU-hours**, resets **Saturday 00:00 UTC** |
+| Max runtime per session | **12 hours** |
+| Idle sessions | Stopped automatically by Kaggle |
+| Concurrent sessions | Limited (2) |
+
+- The 12 h is a per-session cap, not a separate budget.
+- The 30 h is the weekly pool; restarting does not refund it.
+- Whether `GPU T4 x2` consumes quota at 2x wall-clock is unconfirmed. Assume it
+  might, and plan for about 15 h of notebook time per week.
+- `/kaggle/temp` (model binaries and any download) is wiped each new session, so
+  the model is re-fetched every time unless it lives in a private dataset.
+
+---
+
+## Security
+
+- The quick tunnel is a **public URL**. Your only protection is
+  `--api-key sk-local`; change it if you care, and keep the URL private.
+- Keep the model dataset **private**.
+- Never commit the tunnel URL or key to a public repository.
+- This serves an abliterated model; treat its output as untrusted.
+
+---
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `kat_setup.py` | Start / stop / status script (this folder) |
+| `README.md` | This document |
+| `update-kat-url.ps1` | Rewrites the OpenCode provider URL after a restart |
