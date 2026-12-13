@@ -267,13 +267,23 @@ def start_tunnel():
         stdout=logf, stderr=subprocess.STDOUT,
     )
 
-    for _ in range(30):
+    last = ""
+    for _ in range(90):                  # up to 3 minutes
         time.sleep(2)
-        m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com",
-                      open(TUNNEL_LOG, errors="replace").read())
+        last = open(TUNNEL_LOG, errors="replace").read()
+        m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", last)
         if m:
             return m.group(0)
-    raise SystemExit("no tunnel URL yet - check " + TUNNEL_LOG)
+        if "failed" in last.lower() or "error" in last.lower():
+            break
+
+    print("\ntunnel log tail:")
+    print("\n".join(last.splitlines()[-20:]))
+    raise SystemExit(
+        "no tunnel URL.\n"
+        "Common causes: quick-tunnel rate limit (retry in a few minutes), "
+        "Internet disabled, or cloudflared could not reach Cloudflare."
+    )
 
 
 # --------------------------------------------------------------------------- #
