@@ -345,6 +345,18 @@ def main():
     log("[4/4] tunnel")
     url = start_tunnel()
 
+    # self-test: prove the server answers before we claim READY
+    code = sh(
+        f"curl -s -o /dev/null -w '%{{http_code}}' -m 120 "
+        f"-H 'Authorization: Bearer {API_KEY}' http://127.0.0.1:{PORT}/v1/models"
+    ).strip()
+    log(f"  self-test /v1/models -> HTTP {code}")
+    if code != "200":
+        raise SystemExit(
+            "server is not answering its own endpoint - not ready.\n"
+            "Check: !pgrep -af llama-server   and   tail -30 /kaggle/temp/server.log"
+        )
+
     print("\n" + "=" * 66)
     print("READY")
     print("=" * 66)
