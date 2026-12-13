@@ -187,7 +187,7 @@ What it does, in order:
 4. Finds the `.gguf` (dataset under `/kaggle/input`, or a download in
    `/kaggle/temp`).
 5. Launches `llama-server` with all layers on GPU, split across both T4s.
-6. Waits for `server is listening`, then checks that VRAM is actually in use.
+6. Waits for `listening on http`, then checks that VRAM is actually in use.
 7. Starts a Cloudflare quick tunnel and prints the public URL.
 
 Expect **2-4 minutes**, mostly model loading. You are done when you see:

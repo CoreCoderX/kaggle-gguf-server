@@ -224,7 +224,9 @@ def start_server(server, env, model, ctx, alias, no_kv_offload):
             txt = open(SERVER_LOG, errors="replace").read()
         except OSError:
             continue
-        if "server is listening" in txt:
+        # llama.cpp versions differ: "server is listening" vs
+        # "server_on_li: listening on http://...". Match broadly.
+        if "listening on http" in txt or "server is listening" in txt:
             break
         if proc.poll() is not None:
             print(txt[-3000:])
