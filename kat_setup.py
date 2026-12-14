@@ -74,7 +74,8 @@ def sh(cmd, check=False):
 
 
 def log(msg):
-    print(msg, flush=True)
+    """Every line is timestamped so a restored cell output can't look live."""
+    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())}Z] {msg}", flush=True)
 
 
 def kill_all(pattern):
@@ -215,7 +216,12 @@ def start_server(server, env, model, ctx, alias, no_kv_offload):
 
     log(f"  launching (ctx={ctx}) ...")
     logf = open(SERVER_LOG, "w")
-    proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, env=env)
+    # start_new_session=True detaches llama-server into its own session.
+    # Without it the process inherits the notebook shell's process group, and
+    # Jupyter/Kaggle kills that group when the cell finishes - which looks
+    # exactly like "server started, then silently vanished".
+    proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, env=env,
+                            start_new_session=True)
 
     txt = ""
     for _ in range(180):                 # up to 15 minutes
@@ -265,6 +271,7 @@ def start_tunnel():
     subprocess.Popen(
         [cf, "tunnel", "--url", f"http://127.0.0.1:{PORT}", "--no-autoupdate"],
         stdout=logf, stderr=subprocess.STDOUT,
+        start_new_session=True,          # survive the notebook cell ending
     )
 
     last = ""
@@ -358,7 +365,7 @@ def main():
         )
 
     print("\n" + "=" * 66)
-    print("READY")
+    print("READY  " + time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime()))
     print("=" * 66)
     print(f"  base URL : {url}/v1")
     print(f"  model    : {args.alias}")
