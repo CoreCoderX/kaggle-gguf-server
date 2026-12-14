@@ -559,6 +559,8 @@ def main():
                     help="where --download writes files")
     ap.add_argument("--list-models", action="store_true",
                     help="list cached .gguf files and exit")
+    ap.add_argument("--no-warmup", action="store_true",
+                    help="skip the warm-up generation (first request will be slow)")
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--stop", action="store_true")
 
@@ -606,6 +608,29 @@ def main():
             "server is not answering its own endpoint - not ready.\n"
             "Check: !pgrep -af llama-server   and   tail -30 /kaggle/temp/server.log"
         )
+
+    # Warm-up. The FIRST generation after loading takes 2-3 minutes on T4:
+    # graph construction plus page-cache faults on the mmap'd weights. The old
+    # behaviour was that the user's first real message ate that cost and often
+    # timed out in their client. Absorb it here instead, so READY is honest.
+    if not args.no_warmup:
+        log("  warming up (the first generation is slow, 2-3 min) ...")
+        body = json.dumps({"prompt": "Hello", "n_predict": 8, "temperature": 0})
+        t0 = time.time()
+        out = sh(
+            f"curl -s -m 600 -H 'Authorization: Bearer {API_KEY}' "
+            f"-H 'Content-Type: application/json' -d '{body}' "
+            f"http://127.0.0.1:{PORT}/completion"
+        )
+        dt = time.time() - t0
+        try:
+            timings = json.loads(out).get("timings") or {}
+            tps = timings.get("predicted_per_second")
+            log(f"  warm-up took {dt:.0f}s"
+                + (f", {tps:.1f} tok/s after it" if tps else ""))
+        except ValueError:
+            log(f"  warm-up returned no timings after {dt:.0f}s")
+            log("  (server may still be usable - check with --status)")
 
     print("\n" + "=" * 66)
     print("READY  " + time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime()))

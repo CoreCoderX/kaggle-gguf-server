@@ -190,6 +190,11 @@ What it does, in order:
 6. Waits for `listening on http`, then checks that VRAM is actually in use.
 7. Starts a Cloudflare quick tunnel and prints the public URL.
 8. Calls `/v1/models` itself and refuses to print `READY` unless it gets `200`.
+9. Runs one warm-up generation. The **first** generation after loading takes
+   **2-3 minutes** on T4 (graph build + page-cache faults on the mmap'd
+   weights); every request after it is fast. That cost is paid here, so the
+   next `READY` means your first message is actually fast. Skip with
+   `--no-warmup`.
 
 Expect **2-4 minutes**, mostly model loading. You are done when you see:
 
