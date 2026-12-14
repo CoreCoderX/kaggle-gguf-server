@@ -564,6 +564,10 @@ def main():
 
     args = ap.parse_args()
 
+    # /kaggle/temp does not exist on a brand-new session, so create it before
+    # anything (including --status) touches a path under it.
+    os.makedirs(WORK_DIR, exist_ok=True)
+
     if args.list_models:
         cmd_list_models()
         return
