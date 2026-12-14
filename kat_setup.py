@@ -417,7 +417,23 @@ def start_server(server, env, model, ctx, alias, opts):
             )
         if proc.poll() is not None:
             print(txt[-3000:])
-            raise SystemExit("server died - see the log above (usually OOM)")
+            low = txt.lower()
+            if "lora" in low and ("does not exist in base model" in low
+                                  or "failed to apply" in low):
+                raise SystemExit(
+                    "LoRA adapter does not match this base model.\n"
+                    "Use the other variant: -v3-f16 (fused) instead of "
+                    "-v3-unmerged-f16.\n"
+                    "The fused variant is the one that works with unsloth "
+                    "dynamic GGUFs."
+                )
+            if "out of memory" in low or "cudamalloc" in low:
+                raise SystemExit(
+                    "Out of VRAM while loading.\n"
+                    "Lower --ctx, or move experts to RAM with --n-cpu-moe 16 "
+                    "(raise the number until it loads)."
+                )
+            raise SystemExit("server died - see the log above")
     else:
         print(txt[-3000:])
         raise SystemExit("timed out waiting for the server to listen")

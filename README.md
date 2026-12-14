@@ -281,6 +281,30 @@ Notes worth knowing before you spend the download:
 
 - Kaggle gives ~30 GB RAM. Keep `--ctx` at 65536-131072, not 262144.
 
+### Recommended Qwen4 configuration
+
+If you just want the best Qwen4 you can get on 2 x T4 for coding agents, use
+this and change nothing else:
+
+```python
+!python kat_setup.py --preset qwen4 --ctx 65536 --reasoning-budget 32768 \
+    --model /kaggle/temp/models/manual/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+    --lora /kaggle/temp/models/manual/Qwen4-35B-A3B-Pi-Hermes-Concise-LoRA-v3-f16.gguf:0.75
+```
+
+Why these values:
+
+| Choice | Reason |
+|---|---|
+| `UD-Q4_K_XL` | Highest quant that fits. A 263-sample study measured IQ2_XXS at 79.85% vs BF16 87.07%; quant level is measurable, so pay for bits. |
+| `--ctx 65536` | The only context where Q4_K_XL's 24.7 GB of weights stay in VRAM. 128k needs expert offload, which costs speed and RAM. |
+| `--lora ...:0.75` | Agent/tool-use tune with a measured loop rate of 1.9% -> 0.7%. 0.75 keeps 128k long-context coherence; 1.0 drops it to ~83%. |
+| `--reasoning-budget 32768` | Caps thinking so a looping thought cannot burn the whole context. Lower it to 16384 if replies feel slow. |
+
+LoRA variant matters: use the **fused** `-v3-f16` file. The `-v3-unmerged-f16`
+file fails on llama.cpp's unsloth dynamic GGUFs with
+`LoRA tensor 'blk.0.attn_gate.weight' does not exist in base model`.
+
 ### KAT v2.5, non-abliterated
 
 If you want the unmodified weights instead of the abliterated derivative, the
