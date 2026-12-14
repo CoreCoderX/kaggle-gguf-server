@@ -189,18 +189,24 @@ What it does, in order:
 5. Launches `llama-server` with all layers on GPU, split across both T4s.
 6. Waits for `listening on http`, then checks that VRAM is actually in use.
 7. Starts a Cloudflare quick tunnel and prints the public URL.
+8. Calls `/v1/models` itself and refuses to print `READY` unless it gets `200`.
 
 Expect **2-4 minutes**, mostly model loading. You are done when you see:
 
 ```
 ==================================================================
-READY
+READY  2026-12-14 05:12:41Z
 ==================================================================
   base URL : https://something-words.trycloudflare.com/v1
   model    : kat-coder-v2.5
+  preset   : kat  (Qwen3.6-class coder (KAT-Coder, Qwen3.6-*, Tiel))
   api key  : sk-local
 ==================================================================
 ```
+
+The timestamp is there on purpose. A Kaggle notebook restores the **last run's
+output** when you reopen it, so an old `READY` block can look live when nothing
+is running. If the date is not today, it is stale.
 
 ### Useful flags
 
@@ -212,7 +218,85 @@ READY
 !python kat_setup.py --model /kaggle/input/kat-model/kat-q4km.gguf
 !python kat_setup.py --model /kaggle/temp/kat/kat-q4km.gguf
 !python kat_setup.py --alias my-model      # if your client expects another name
+
+!python kat_setup.py --list-models         # what .gguf files are cached
+!python kat_setup.py --preset qwen4        # Qwen4-35B-A3B flags (see below)
+!python kat_setup.py --download <url>      # fetch a .gguf, size-checked
+!python kat_setup.py --lora adapter.gguf:0.75
 ```
+
+---
+
+## Presets
+
+`--preset` selects the flags a model family needs. Default is `kat`, which is
+the configuration proven in this repo. Nothing changes if you ignore presets.
+
+| Preset | For | What it sets |
+|---|---|---|
+| `kat` | Qwen3.6-class coders (KAT-Coder, Qwen3.6-*, Tiel) | defaults, `--no-reasoning-preserve` |
+| `qwen4` | Qwen4-35B-A3B | Qwen's sampling values, `--reasoning on`, `--no-mmproj`, engram table in RAM |
+
+### Qwen4-35B-A3B on 2 x T4
+
+Qwen4 is a 35B-total / 3B-active MoE **plus a separate ~20B n-gram ("engram" /
+"PLE") table**. That makes the files larger than a plain 35B model:
+
+| Quant | Size |
+|---|---|
+| `UD-IQ2_XXS` | 23.4 GB |
+| `UD-IQ2_M` | 26.6 GB |
+| `UD-IQ3_XXS` | 28.7 GB |
+| `UD-IQ4_XS` | 32.0 GB |
+| `UD-Q4_K_M` | 35.2 GB |
+
+Do not try to fit all of that in VRAM. The engram table is a **lookup**, not a
+matrix multiply, and only 3B parameters activate per token - so the `qwen4`
+preset keeps the table in system RAM with:
+
+```
+-ot per_layer_token_embd=CPU
+```
+
+Community reports put this at **40+ tok/s at 262k context on dual T4**. If VRAM
+is still tight, move routed experts to RAM too:
+
+```python
+!python kat_setup.py --preset qwen4 \
+    --model /kaggle/temp/models/qwen4/q4.gguf \
+    --ctx 131072 --n-cpu-moe 20 --moe-cache-mib 8192
+```
+
+Notes worth knowing before you spend the download:
+
+- **MTP made decoding slower** on dual T4 in community testing. Leave it off.
+- Sampling matters. llama.cpp's defaults (`min-p 0.05`, `repeat-penalty 1.1`)
+  degrade Qwen4; the preset sets Qwen's published values instead.
+- Several users report **tool-call looping** with the base Qwen4 in agent
+  harnesses. A LoRA fine-tune with a measured loop-rate reduction exists:
+
+  ```python
+  !python kat_setup.py --preset qwen4 --lora adapter.gguf:0.75
+  ```
+
+- Kaggle gives ~30 GB RAM. Keep `--ctx` at 65536-131072, not 262144.
+
+### KAT v2.5, non-abliterated
+
+If you want the unmodified weights instead of the abliterated derivative, the
+GGUF is published separately. Same architecture, same speed:
+
+```python
+# https://huggingface.co/mradermacher/KAT-Coder-V2.5-Dev-i1-GGUF
+# KAT-Coder-V2.5-Dev.i1-Q4_K_M.gguf  = 21,166,758,720 bytes
+!python kat_setup.py \
+    --model /kaggle/temp/models/kat-normal/kat-normal-q4km.gguf --ctx 131072
+```
+
+Pass `--model` explicitly: with several `.gguf` files cached, the script picks
+the **largest** one and will otherwise load a different model than you expect.
+`--list-models` shows everything that is cached.
+
 
 ---
 

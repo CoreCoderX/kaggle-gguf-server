@@ -9,10 +9,27 @@ can use it.
 
 Usage (inside a Kaggle notebook cell):
 
-    !python kat_setup.py                 # start server + tunnel
+    !python kat_setup.py                 # KAT / Qwen3.6-class coder, ctx 131072
     !python kat_setup.py --status        # is it running? GPU in use?
     !python kat_setup.py --stop          # stop server + tunnel
-    !python kat_setup.py --ctx 16384     # smaller context if you hit OOM
+    !python kat_setup.py --ctx 32768     # smaller context if you hit OOM
+    !python kat_setup.py --preset qwen4  # Qwen4-35B-A3B (sparse MoE + engram)
+    !python kat_setup.py --list-models   # what .gguf files are already cached
+    !python kat_setup.py --download URL  # fetch a .gguf (repeatable), size-checked
+
+Presets
+-------
+`--preset` selects the sampling / offload flags that a model family expects.
+The default `kat` preset is unchanged from earlier releases.
+
+  kat    Qwen3.6-class coders (KAT-Coder, Qwen3.6-*, Tiel).
+         Defaults, reasoning not preserved between turns.
+
+  qwen4  Qwen4-35B-A3B: 35B total / 3B active MoE, plus a ~20B n-gram
+         ("PLE" / engram) table. Sampling follows Qwen's published values.
+         The engram table is a lookup, not compute, so it is kept in system
+         RAM with -ot per_layer_token_embd=CPU. If VRAM is still tight, add
+         --n-cpu-moe 20 to move routed experts to RAM as well.
 
 Why this script exists
 ----------------------
@@ -32,10 +49,15 @@ Every non-obvious failure we hit is handled here:
 
 4. The model is a reasoner: with a small max_tokens the reply has empty
    `content` and everything lands in `reasoning_content`.
-   -> Documented in README, and `--no-reasoning-preserve` is on by default.
+   -> Documented in README, and `--no-reasoning-preserve` is on for `kat`.
 
 5. Cloudflare quick tunnel URLs change on every restart.
    -> The URL is printed in a copy-paste block at the end.
+
+6. Jupyter/Kaggle kills a cell's process group when the cell finishes, which
+   used to kill llama-server and cloudflared silently right after they
+   started.
+   -> Both are launched with start_new_session=True.
 
 Tested with: llama.cpp b13171, ubuntu-cuda-12.8-x64, T4 x2, 128k context.
 """
@@ -55,11 +77,45 @@ import urllib.request
 DEFAULT_BUILD = "b13171"
 LLAMA_DIR = "/kaggle/temp/llama"
 WORK_DIR = "/kaggle/temp"
+MODELS_DIR = os.path.join(WORK_DIR, "models")
 SERVER_LOG = os.path.join(WORK_DIR, "server.log")
 TUNNEL_LOG = os.path.join(WORK_DIR, "tunnel.log")
 API_KEY = "sk-local"
 ALIAS = "kat-coder-v2.5"
 PORT = 8080
+
+
+# --------------------------------------------------------------------------- #
+# presets
+# --------------------------------------------------------------------------- #
+PRESETS = {
+    # Unchanged from earlier releases: this is what has been proven end to end.
+    "kat": {
+        "desc": "Qwen3.6-class coder (KAT-Coder, Qwen3.6-*, Tiel)",
+        "sampling": [],
+        "extra": ["--jinja", "--no-reasoning-preserve"],
+        "ub": "512",
+        "tensor_split": "1,1",
+        "split_mode": None,
+        "expert_offload": [],
+    },
+    # Qwen4-35B-A3B. Sampling values are the ones Qwen publishes; llama.cpp's
+    # defaults (min-p 0.05, repeat-penalty 1.1) degrade this model.
+    "qwen4": {
+        "desc": "Qwen4-35B-A3B (sparse MoE + PLE engram table)",
+        "sampling": [
+            "--temp", "1.0", "--top-p", "0.95", "--top-k", "20",
+            "--min-p", "0.0", "--repeat-penalty", "1.0",
+        ],
+        "extra": ["--jinja", "--no-mmproj", "--reasoning", "on"],
+        "ub": "256",
+        "tensor_split": "1,1",
+        "split_mode": "layer",
+        # The n-gram table is a lookup, not a matmul, so RAM is the right home
+        # for it and it costs almost nothing in speed.
+        "expert_offload": ["-ot", "per_layer_token_embd=CPU"],
+    },
+}
 
 
 # --------------------------------------------------------------------------- #
@@ -155,8 +211,54 @@ def ensure_toolchain(build):
             "\nFix: install the missing CUDA 12 libs, or use the cuda-13.5 build."
         )
 
-    log("  CUDA backend resolves all libraries ✅")
+    log("  CUDA backend resolves all libraries OK")
     return server, env
+
+
+# --------------------------------------------------------------------------- #
+# model downloads
+# --------------------------------------------------------------------------- #
+def remote_size(url):
+    """Content-Length of a URL, or 0 if the server won't say."""
+    try:
+        req = urllib.request.Request(url, method="HEAD")
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return int(r.headers.get("Content-Length") or 0)
+    except Exception as e:
+        log(f"  note: no size check for this URL ({type(e).__name__})")
+        return 0
+
+
+def download_files(urls, dest_dir):
+    """Fetch .gguf files with curl (-f so HTTP errors don't save an error page)."""
+    os.makedirs(dest_dir, exist_ok=True)
+    for url in urls:
+        name = url.split("?")[0].rstrip("/").split("/")[-1]
+        dest = os.path.join(dest_dir, name)
+        expected = remote_size(url)
+
+        if os.path.exists(dest) and expected and os.path.getsize(dest) == expected:
+            log(f"  cached: {name} ({expected / 1e9:.2f} GB)")
+            continue
+
+        log(f"  downloading {name} ...")
+        rc = subprocess.call(
+            ["curl", "-L", "-f", "--retry", "5", "-C", "-", "--progress-bar",
+             "-o", dest, url]
+        )
+        if rc != 0:
+            raise SystemExit(
+                f"download failed: {url}\n"
+                "A 404 usually means the filename is wrong (check dots vs dashes)."
+            )
+
+        got = os.path.getsize(dest)
+        if expected and got != expected:
+            raise SystemExit(
+                f"size mismatch for {name}: got {got}, expected {expected}.\n"
+                "Re-run to resume; if it keeps failing the file is truncated."
+            )
+        log(f"  got {name} ({got / 1e9:.2f} GB)")
 
 
 # --------------------------------------------------------------------------- #
@@ -169,24 +271,112 @@ def find_model(explicit):
         return explicit
 
     # preferred: a private Kaggle dataset mounted under /kaggle/input
+    hits = []
     for pattern in ("/kaggle/input/**/*.gguf", os.path.join(WORK_DIR, "**/*.gguf")):
         hits = glob.glob(pattern, recursive=True)
         if hits:
-            hits.sort(key=lambda p: os.path.getsize(p), reverse=True)
-            return hits[0]
+            break
+
+    if hits:
+        hits.sort(key=lambda p: os.path.getsize(p), reverse=True)
+        if len(hits) > 1:
+            log(f"  {len(hits)} .gguf files found, using the largest:")
+            for p in hits[:6]:
+                log(f"    {os.path.getsize(p) / 1e9:6.2f} GB  {p}")
+            log("  (pass --model /path/to/file.gguf to pick a different one)")
+        return hits[0]
 
     raise SystemExit(
         "No .gguf found.\n"
         "Best practice: upload the model as a PRIVATE Kaggle dataset and attach it;\n"
         "it then appears under /kaggle/input/<dataset>/*.gguf.\n"
-        "Or pass --model /path/to/model.gguf"
+        "Or pass --model /path/to/model.gguf\n"
+        "Or fetch one now: --download <huggingface resolve URL>"
     )
+
+
+def cmd_list_models():
+    hits = sorted(
+        glob.glob(os.path.join(WORK_DIR, "**/*.gguf"), recursive=True),
+        key=os.path.getsize, reverse=True,
+    )
+    if not hits:
+        print(f"no .gguf files under {WORK_DIR}")
+        return
+    print(f"{len(hits)} .gguf file(s) under {WORK_DIR}:\n")
+    total = 0
+    for p in hits:
+        sz = os.path.getsize(p)
+        total += sz
+        print(f"{sz / 1e9:7.2f} GB  {p}")
+    print(f"\ntotal: {total / 1e9:.2f} GB")
+    print("\nchoose one with:  --model <path>")
 
 
 # --------------------------------------------------------------------------- #
 # server
 # --------------------------------------------------------------------------- #
-def start_server(server, env, model, ctx, alias, no_kv_offload):
+def build_server_cmd(server, model, ctx, alias, opts):
+    """Assemble the llama-server argv. Kept separate so it can be unit-tested."""
+    preset = PRESETS[opts.preset]
+
+    cmd = [
+        server, "-m", model,
+        "--alias", alias,
+        "--host", "0.0.0.0", "--port", str(PORT),
+        "--api-key", API_KEY,
+        "-ngl", "99",                     # 0 is the default and means CPU-only!
+        "--tensor-split", preset["tensor_split"],   # spread across both T4s
+        "-fa", "on",
+        "-c", str(ctx),
+        "-ctk", "q8_0", "-ctv", "q8_0",   # quantized KV cache
+        "-b", "2048", "-ub", str(opts.ub or preset["ub"]),
+        "--parallel", "1", "--threads", "4",
+    ]
+
+    if preset["split_mode"]:
+        cmd += ["-sm", preset["split_mode"]]
+
+    # preset-specific behaviour: sampling, reasoning, vision suppression
+    cmd += preset["extra"]
+    cmd += preset["sampling"]
+
+    # keep the lookup table (and optionally the experts) out of VRAM
+    if not opts.no_expert_offload:
+        cmd += preset["expert_offload"]
+
+    if opts.n_cpu_moe is not None:
+        cmd += ["--n-cpu-moe", str(opts.n_cpu_moe)]
+    if opts.moe_cache_mib is not None:
+        cmd += ["--moe-cache-mib", str(opts.moe_cache_mib)]
+
+    # extra GGUF shards (Qwen4's separate engram / PLE table)
+    if opts.ple:
+        if not os.path.exists(opts.ple):
+            raise SystemExit(f"--ple file not found: {opts.ple}")
+        cmd += ["--ple", opts.ple]
+
+    # LoRA adapter, optionally scaled:  --lora adapter.gguf:0.75
+    # rpartition so a Windows drive letter (C:\...) isn't mistaken for a scale.
+    if opts.lora:
+        path, scale = opts.lora, None
+        head, _, tail = opts.lora.rpartition(":")
+        if head and tail and re.fullmatch(r"\d*\.?\d+", tail):
+            path, scale = head, tail
+        if not os.path.exists(path):
+            raise SystemExit(f"--lora file not found: {path}")
+        cmd += ["--lora-scaled", f"{path}:{scale}" if scale else path]
+
+    if opts.reasoning_budget is not None:
+        cmd += ["--reasoning-budget", str(opts.reasoning_budget)]
+
+    if opts.no_kv_offload:
+        cmd.append("--no-kv-offload")    # KV cache in RAM, for large contexts
+
+    return cmd
+
+
+def start_server(server, env, model, ctx, alias, opts):
     kill_all("llama-server")
     if port_in_use(PORT):
         sh(f"fuser -k {PORT}/tcp 2>/dev/null; true")
@@ -197,24 +387,9 @@ def start_server(server, env, model, ctx, alias, no_kv_offload):
         raise SystemExit("No GPU visible: attach 'GPU T4 x2' to this notebook.")
     log(f"  GPU: {gpu.replace(chr(10), ', ')}")
 
-    cmd = [
-        server, "-m", model,
-        "--alias", alias,
-        "--host", "0.0.0.0", "--port", str(PORT),
-        "--api-key", API_KEY,
-        "--jinja", "--no-reasoning-preserve",
-        "-ngl", "99",                    # 0 is the default and means CPU-only!
-        "--tensor-split", "1,1",         # spread across both T4s
-        "-fa", "on",
-        "-c", str(ctx),
-        "-ctk", "q8_0", "-ctv", "q8_0",  # quantized KV cache
-        "-b", "2048", "-ub", "512",
-        "--parallel", "1", "--threads", "4",
-    ]
-    if no_kv_offload:
-        cmd.append("--no-kv-offload")    # KV cache in RAM, for large contexts
+    cmd = build_server_cmd(server, model, ctx, alias, opts)
 
-    log(f"  launching (ctx={ctx}) ...")
+    log(f"  launching (preset={opts.preset}, ctx={ctx}) ...")
     logf = open(SERVER_LOG, "w")
     # start_new_session=True detaches llama-server into its own session.
     # Without it the process inherits the notebook shell's process group, and
@@ -234,6 +409,12 @@ def start_server(server, env, model, ctx, alias, no_kv_offload):
         # "server_on_li: listening on http://...". Match broadly.
         if "listening on http" in txt or "server is listening" in txt:
             break
+        if "unknown argument" in txt or "invalid argument" in txt:
+            print(txt[-3000:])
+            raise SystemExit(
+                "llama-server rejected a flag. Check that the build matches the "
+                "preset (--build), or that the quant supports the option."
+            )
         if proc.poll() is not None:
             print(txt[-3000:])
             raise SystemExit("server died - see the log above (usually OOM)")
@@ -241,7 +422,7 @@ def start_server(server, env, model, ctx, alias, no_kv_offload):
         print(txt[-3000:])
         raise SystemExit("timed out waiting for the server to listen")
 
-    log("  server is listening on 0.0.0.0:%d ✅" % PORT)
+    log("  server is listening on 0.0.0.0:%d OK" % PORT)
 
     # verify the GPU is actually being used
     used = sh("nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits || true")
@@ -250,7 +431,7 @@ def start_server(server, env, model, ctx, alias, no_kv_offload):
         log("  WARNING: GPU memory is ~0 - model is probably on CPU.")
         log("           Check `--status`; expect 10+ GB per card.")
     else:
-        log(f"  VRAM in use: {', '.join(str(m) + ' MiB' for m in mibs)} ✅")
+        log(f"  VRAM in use: {', '.join(str(m) + ' MiB' for m in mibs)} OK")
     return proc
 
 
@@ -310,6 +491,12 @@ def cmd_status():
                        open(TUNNEL_LOG, errors="replace").read())
         print("\ntunnel:", m[-1] if m else "(none)")
 
+    code = sh(
+        f"curl -s -o /dev/null -w '%{{http_code}}' -m 10 "
+        f"-H 'Authorization: Bearer {API_KEY}' http://127.0.0.1:{PORT}/v1/models"
+    ).strip()
+    print(f"local /v1/models: HTTP {code}" + ("  (alive)" if code == "200" else "  (dead)"))
+
 
 def cmd_stop():
     kill_all("llama-server")
@@ -321,23 +508,59 @@ def cmd_stop():
 # main
 # --------------------------------------------------------------------------- #
 def main():
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     ap.add_argument("--model", help="path to .gguf (auto-detected if omitted)")
     ap.add_argument("--build", default=DEFAULT_BUILD, help="llama.cpp release tag")
     ap.add_argument("--ctx", type=int, default=131072, help="context size")
     ap.add_argument("--alias", default=ALIAS, help="model name clients must send")
+    ap.add_argument("--preset", choices=sorted(PRESETS), default="kat",
+                    help="model-family flags (default: kat)")
     ap.add_argument("--no-kv-offload", action="store_true",
                     help="keep KV cache in RAM (use if you hit GPU OOM)")
+
+    # Qwen4 / large-MoE knobs
+    ap.add_argument("--n-cpu-moe", type=int, metavar="N",
+                    help="keep N routed-expert layers in RAM (0 = all on GPU)")
+    ap.add_argument("--moe-cache-mib", type=int, metavar="MIB",
+                    help="per-GPU cache for offloaded experts (e.g. 8192)")
+    ap.add_argument("--no-expert-offload", action="store_true",
+                    help="do NOT move the engram table to RAM (not recommended)")
+    ap.add_argument("--ple", metavar="FILE",
+                    help="extra GGUF shard, e.g. Qwen4's separate engram table")
+    ap.add_argument("--lora", metavar="FILE[:SCALE]",
+                    help="LoRA adapter, optionally scaled (e.g. adapter.gguf:0.75)")
+    ap.add_argument("--reasoning-budget", type=int, metavar="N",
+                    help="cap thinking tokens (preset qwen4 only)")
+    ap.add_argument("--ub", metavar="N", help="override the preset's batch size")
+
+    # downloads / introspection
+    ap.add_argument("--download", action="append", metavar="URL",
+                    help="fetch a .gguf (repeatable); size-checked, resumable")
+    ap.add_argument("--model-dir", default=os.path.join(MODELS_DIR, "manual"),
+                    help="where --download writes files")
+    ap.add_argument("--list-models", action="store_true",
+                    help="list cached .gguf files and exit")
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--stop", action="store_true")
+
     args = ap.parse_args()
 
+    if args.list_models:
+        cmd_list_models()
+        return
     if args.status:
         cmd_status()
         return
     if args.stop:
         cmd_stop()
         return
+
+    if args.download:
+        log("[download]")
+        download_files(args.download, args.model_dir)
 
     log("[1/4] toolchain")
     server, env = ensure_toolchain(args.build)
@@ -347,7 +570,7 @@ def main():
     log(f"  {model} ({os.path.getsize(model) / 1e9:.1f} GB)")
 
     log("[3/4] llama-server")
-    start_server(server, env, model, args.ctx, args.alias, args.no_kv_offload)
+    start_server(server, env, model, args.ctx, args.alias, args)
 
     log("[4/4] tunnel")
     url = start_tunnel()
@@ -369,6 +592,7 @@ def main():
     print("=" * 66)
     print(f"  base URL : {url}/v1")
     print(f"  model    : {args.alias}")
+    print(f"  preset   : {args.preset}  ({PRESETS[args.preset]['desc']})")
     print(f"  api key  : {API_KEY}")
     print("\n  test from your PC:")
     print(f'    curl.exe -H "Authorization: Bearer {API_KEY}" {url}/v1/models')
