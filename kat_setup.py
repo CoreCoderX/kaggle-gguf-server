@@ -266,9 +266,32 @@ def download_files(urls, dest_dir):
 # --------------------------------------------------------------------------- #
 def find_model(explicit):
     if explicit:
-        if not os.path.exists(explicit):
-            raise SystemExit(f"model not found: {explicit}")
-        return explicit
+        if os.path.exists(explicit):
+            return explicit
+        # The path may not match what --download actually saved (it keeps the
+        # HuggingFace filename). Try the same basename anywhere under WORK_DIR,
+        # then fall back to the only cached model if there is exactly one.
+        same = glob.glob(
+            os.path.join(WORK_DIR, "**", os.path.basename(explicit)), recursive=True
+        )
+        if len(same) == 1:
+            log(f"  --model {explicit} not found; using {same[0]}")
+            return same[0]
+        if len(same) > 1:
+            raise SystemExit(
+                f"{len(same)} files are named {os.path.basename(explicit)}:\n"
+                + "\n".join(same)
+                + "\nPass the full path you want."
+            )
+        cached = glob.glob(os.path.join(WORK_DIR, "**/*.gguf"), recursive=True)
+        if len(cached) == 1:
+            log(f"  --model {explicit} not found; using the only cached model:")
+            log(f"    {cached[0]}")
+            return cached[0]
+        raise SystemExit(
+            f"model not found: {explicit}\n"
+            f"{len(cached)} .gguf file(s) are cached - see --list-models"
+        )
 
     # preferred: a private Kaggle dataset mounted under /kaggle/input
     hits = []
