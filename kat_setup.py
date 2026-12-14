@@ -13,6 +13,7 @@ Usage (inside a Kaggle notebook cell):
     !python kat_setup.py                 # KAT / Qwen3.6-class coder, ctx 131072
     !python kat_setup.py --status        # is it running? GPU in use?
     !python kat_setup.py --stop          # stop server + tunnel
+    !python kat_setup.py --tunnel-only   # new tunnel URL, model stays loaded
     !python kat_setup.py --ctx 32768     # smaller context if you hit OOM
     !python kat_setup.py --preset qwen4  # Qwen4-35B-A3B (sparse MoE + engram)
     !python kat_setup.py --list-models   # what .gguf files are already cached
@@ -736,7 +737,47 @@ def start_server(server, env, model, ctx, alias, opts):
 # --------------------------------------------------------------------------- #
 # tunnel
 # --------------------------------------------------------------------------- #
-def start_tunnel():
+def local_models_ok(timeout=10):
+    """True when the llama-server on this machine answers /v1/models."""
+    code = sh(
+        f"curl -s -o /dev/null -w '%{{http_code}}' -m {timeout} "
+        f"-H 'Authorization: Bearer {API_KEY}' http://127.0.0.1:{PORT}/v1/models"
+    ).strip()
+    return code == "200"
+
+
+def tunnel_alive(url, timeout=15):
+    """True when the public tunnel URL answers /v1/models from inside Kaggle."""
+    code = sh(
+        f"curl -s -o /dev/null -w '%{{http_code}}' -m {timeout} "
+        f"-H 'Authorization: Bearer {API_KEY}' {url}/v1/models"
+    ).strip()
+    return code == "200"
+
+
+def announce(url, alias, preset):
+    print("\n" + "=" * 66)
+    print("READY  " + time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime()))
+    print("=" * 66)
+    print(f"  base URL : {url}/v1")
+    print(f"  model    : {alias}")
+    print(f"  preset   : {preset}  ({PRESETS[preset]['desc']})")
+    print(f"  api key  : {API_KEY}")
+    print("\n  test from your PC:")
+    print(f'    curl.exe -H "Authorization: Bearer {API_KEY}" {url}/v1/models')
+    print("\n  point OpenCode at it:")
+    print(f'    .\\update-kat-url.ps1 {url}')
+    print("=" * 66)
+
+
+def start_tunnel(attempts=4):
+    """Start (or reuse) the quick tunnel, retrying when Cloudflare says 429.
+
+    Quick tunnels have an undocumented hourly limit per IP. A 429 is
+    temporary: waiting and asking again usually works, and the model stays
+    loaded meanwhile, so retrying is cheap. A tunnel that is already running
+    and answering is reused instead of being replaced.
+    """
     cf = os.path.join(WORK_DIR, "cloudflared")
     if os.path.exists(cf) and os.path.getsize(cf) < 10_000_000:
         log("  cached cloudflared is incomplete, fetching again")
@@ -749,30 +790,66 @@ def start_tunnel():
             "cloudflared-linux-amd64", cf)
     os.chmod(cf, 0o755)
 
-    kill_all("cloudflared")
-    logf = open(TUNNEL_LOG, "w")
-    subprocess.Popen(
-        [cf, "tunnel", "--url", f"http://127.0.0.1:{PORT}", "--no-autoupdate"],
-        stdout=logf, stderr=subprocess.STDOUT,
-        start_new_session=True,          # survive the notebook cell ending
-    )
+    # reuse a tunnel that is genuinely working - avoids burning the rate limit
+    if running_procs("cloudflared") and os.path.exists(TUNNEL_LOG):
+        old = re.findall(r"https://[a-z0-9-]+\.trycloudflare\.com",
+                         open(TUNNEL_LOG, errors="replace").read())
+        if old and tunnel_alive(old[-1]):
+            log(f"  reusing the running tunnel: {old[-1]}")
+            return old[-1]
 
+    wait = 30
     last = ""
-    for _ in range(90):                  # up to 3 minutes
-        time.sleep(2)
-        last = open(TUNNEL_LOG, errors="replace").read()
-        m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", last)
-        if m:
-            return m.group(0)
-        if "failed" in last.lower() or "error" in last.lower():
-            break
+    for attempt in range(1, attempts + 1):
+        kill_all("cloudflared")
+        logf = open(TUNNEL_LOG, "w")
+        subprocess.Popen(
+            [cf, "tunnel", "--url", f"http://127.0.0.1:{PORT}", "--no-autoupdate"],
+            stdout=logf, stderr=subprocess.STDOUT,
+            start_new_session=True,      # survive the notebook cell ending
+        )
+
+        wait_until = time.time() + 90
+        while time.time() < wait_until:
+            time.sleep(2)
+            last = open(TUNNEL_LOG, errors="replace").read()
+            m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", last)
+            if m:
+                return m.group(0)
+            if re.search(r"provisioning failed|failed with status", last, re.I):
+                break
+
+        limited = re.search(r"\b429\b|rate.?limit", last, re.I) is not None
+        if limited and attempt < attempts:
+            log(f"  Cloudflare is rate-limiting quick tunnels (429). "
+                f"Attempt {attempt}/{attempts}; retrying in {wait}s.")
+            log("  (the model stays loaded, nothing is re-downloaded)")
+            time.sleep(wait)
+            wait = min(wait * 2, 180)
+            continue
+        break
 
     print("\ntunnel log tail:")
     print("\n".join(last.splitlines()[-20:]))
+    if re.search(r"\b429\b|rate.?limit", last, re.I):
+        raise SystemExit(
+            "Cloudflare is still rate-limiting quick tunnels (HTTP 429).\n"
+            "This is a per-IP limit, not a bug in this script, and it usually\n"
+            "clears after 5-10 minutes.\n"
+            "\n"
+            "The model is loaded and running - do NOT restart the session.\n"
+            "Just retry the tunnel alone:\n"
+            "    !python kat_setup.py --tunnel-only\n"
+            "\n"
+            "If you cannot wait: use a named tunnel (needs a Cloudflare account)\n"
+            "    cloudflared tunnel login\n"
+            "    cloudflared tunnel create kat\n"
+            "  and point it at http://127.0.0.1:8080."
+        )
     raise SystemExit(
         "no tunnel URL.\n"
-        "Common causes: quick-tunnel rate limit (retry in a few minutes), "
-        "Internet disabled, or cloudflared could not reach Cloudflare."
+        "Internet disabled, or cloudflared could not reach Cloudflare.\n"
+        "Check Settings -> Internet -> On, then retry: --tunnel-only"
     )
 
 
@@ -885,6 +962,8 @@ def main():
                     help="delete every cached .gguf under /kaggle/temp, then exit")
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--stop", action="store_true")
+    ap.add_argument("--tunnel-only", action="store_true",
+                    help="retry just the tunnel; the loaded model is kept")
 
     args = ap.parse_args()
 
@@ -921,6 +1000,17 @@ def main():
     if args.stop:
         cmd_stop()
         return
+    if args.tunnel_only:
+        if not local_models_ok():
+            raise SystemExit(
+                f"--tunnel-only: nothing answers on 127.0.0.1:{PORT}.\n"
+                "Start the server first:  !python kat_setup.py --recommended\n"
+                "(then retry the tunnel alone as often as you need)"
+            )
+        log("[tunnel] reusing the loaded model - no reload, no download")
+        url = start_tunnel()
+        announce(url, args.alias, args.preset)
+        return
 
     if args.download:
         log("[download]")
@@ -943,23 +1033,16 @@ def main():
     url = start_tunnel()
 
     # self-test: prove the server answers before we claim READY
-    code = sh(
-        f"curl -s -o /dev/null -w '%{{http_code}}' -m 120 "
-        f"-H 'Authorization: Bearer {API_KEY}' http://127.0.0.1:{PORT}/v1/models"
-    ).strip()
-    if code != "200":
+    ok = local_models_ok(timeout=120)
+    if not ok:
         log("  self-test /v1/models failed, waiting up to 2 more minutes")
         for _ in range(12):
             time.sleep(10)
-            code = sh(
-                f"curl -s -o /dev/null -w '%{{http_code}}' -m 30 "
-                f"-H 'Authorization: Bearer {API_KEY}' "
-                f"http://127.0.0.1:{PORT}/v1/models"
-            ).strip()
-            if code == "200":
+            ok = local_models_ok(timeout=30)
+            if ok:
                 break
-    log(f"  self-test /v1/models -> HTTP {code}")
-    if code != "200":
+    log(f"  self-test /v1/models -> {'HTTP 200' if ok else 'no response'}")
+    if not ok:
         raise SystemExit(
             "server is not answering its own endpoint - not ready.\n"
             "Check: !pgrep -af llama-server   and   tail -30 /kaggle/temp/server.log"
@@ -988,18 +1071,7 @@ def main():
             log(f"  warm-up returned no timings after {dt:.0f}s")
             log("  (server may still be usable - check with --status)")
 
-    print("\n" + "=" * 66)
-    print("READY  " + time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime()))
-    print("=" * 66)
-    print(f"  base URL : {url}/v1")
-    print(f"  model    : {args.alias}")
-    print(f"  preset   : {args.preset}  ({PRESETS[args.preset]['desc']})")
-    print(f"  api key  : {API_KEY}")
-    print("\n  test from your PC:")
-    print(f'    curl.exe -H "Authorization: Bearer {API_KEY}" {url}/v1/models')
-    print("\n  point OpenCode at it:")
-    print(f'    .\\update-kat-url.ps1 {url}')
-    print("=" * 66)
+    announce(url, args.alias, args.preset)
 
 
 if __name__ == "__main__":

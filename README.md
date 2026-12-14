@@ -62,6 +62,7 @@ Re-running is safe. Every step checks first and only does what is missing:
 | Split model, shard missing | Lists the missing parts |
 | Cached tarball or `cloudflared` truncated | Deletes and re-fetches it |
 | **Internet switched Off** | Stops immediately with the Settings -> Internet instruction |
+| **Cloudflare 429 (quick-tunnel rate limit)** | Retries by itself (30 s, 60 s, 120 s) with the model still loaded; a running tunnel is reused instead of replaced |
 | Not enough disk for the download | Fails before transferring 25 GB, tells you how much short |
 | No GPU attached | Stops before loading, names the accelerator to pick |
 | `--model` path that does not exist | Falls back to the same filename, then to the only cached model |
@@ -289,6 +290,7 @@ is running. If the date is not today, it is stale.
 !python kat_setup.py --recommended         # everything: proven model + config
 !python kat_setup.py --status              # processes, GPU, log tail, tunnel URL
 !python kat_setup.py --stop                # stop server + tunnel
+!python kat_setup.py --tunnel-only         # new tunnel URL, model stays loaded
 !python kat_setup.py --ctx 16384           # smaller context (more headroom)
 !python kat_setup.py --no-kv-offload       # KV cache in RAM, for huge contexts
 !python kat_setup.py --model /kaggle/input/kat-model/KAT-Coder-V2.5-Dev.i1-Q5_K_M.gguf
@@ -508,6 +510,32 @@ First, always:
 ```python
 !python kat_setup.py --status
 ```
+
+### `429` / `Tunnelstore request failed` (quick-tunnel rate limit)
+
+Cloudflare limits **account-less** quick tunnels per IP, and Kaggle sessions often
+share those IPs. This is the limit, not a broken setup.
+
+The script now retries on its own (30 s, 60 s, 120 s) and reuses a tunnel that is
+already answering. If it still gives up:
+
+```python
+# the model is loaded and running - do NOT restart the session
+!python kat_setup.py --tunnel-only
+```
+
+`--tunnel-only` makes a fresh tunnel URL without reloading the 24.7 GB model, so
+it costs seconds. Run it again every few minutes until you get a URL. Typical
+clear time is **5-10 minutes**.
+
+If it never clears, use a named tunnel (needs a free Cloudflare account):
+
+```bash
+cloudflared tunnel login
+cloudflared tunnel create kat
+```
+
+then run that named tunnel against `http://127.0.0.1:8080`.
 
 | Symptom | Meaning | Action |
 |---|---|---|
