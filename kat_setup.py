@@ -9,13 +9,22 @@ can use it.
 
 Usage (inside a Kaggle notebook cell):
 
+    !python kat_setup.py --recommended   # do everything: proven config + model
     !python kat_setup.py                 # KAT / Qwen3.6-class coder, ctx 131072
     !python kat_setup.py --status        # is it running? GPU in use?
     !python kat_setup.py --stop          # stop server + tunnel
     !python kat_setup.py --ctx 32768     # smaller context if you hit OOM
     !python kat_setup.py --preset qwen4  # Qwen4-35B-A3B (sparse MoE + engram)
     !python kat_setup.py --list-models   # what .gguf files are already cached
+    !python kat_setup.py --clean         # delete cached .gguf files
     !python kat_setup.py --download URL  # fetch a .gguf (repeatable), size-checked
+
+`--recommended` is the one-command path: it downloads KAT-Coder-V2.5-Dev
+i1-Q5_K_M (24.7 GB) if it is not cached, then serves it at 131072 context with
+the `kat` preset - the configuration measured on T4 x2 at ~50-60 tok/s.
+
+Idempotent by design: running it twice in the same session reuses the build,
+the model and the toolchain instead of downloading anything again.
 
 Presets
 -------
@@ -59,6 +68,24 @@ Every non-obvious failure we hit is handled here:
    started.
    -> Both are launched with start_new_session=True.
 
+7. Different starting points: a brand-new session (nothing on disk), a re-run
+   in the same session (everything cached), a half-finished download, and a
+   stale toolchain. Each used to need manual cleanup.
+   -> The script checks what already exists and only does the missing work:
+      build present -> no download/extract, model present -> no download,
+      truncated archive or partial .gguf -> repaired rather than trusted.
+      `--download` resumes and verifies size + GGUF magic bytes.
+
+8. Kaggle resets Settings -> Internet to Off on new sessions.
+   -> Anything that needs the network fails early with that exact instruction
+      instead of a urllib traceback.
+
+9. Deleting the model to free disk is common; re-downloading it by hand is
+   error prone (HuggingFace filenames use dots, and a wrong name returns a
+   tiny HTML page).
+   -> `--recommended` knows the URL, and every download is checked for size
+      and magic bytes before it is used.
+
 Tested with: llama.cpp b13171, ubuntu-cuda-12.8-x64, T4 x2, 128k context.
 """
 
@@ -75,6 +102,7 @@ import time
 import urllib.request
 
 DEFAULT_BUILD = "b13171"
+DEFAULT_CTX = 131072
 LLAMA_DIR = "/kaggle/temp/llama"
 WORK_DIR = "/kaggle/temp"
 MODELS_DIR = os.path.join(WORK_DIR, "models")
@@ -83,6 +111,17 @@ TUNNEL_LOG = os.path.join(WORK_DIR, "tunnel.log")
 API_KEY = "sk-local"
 ALIAS = "kat-coder-v2.5"
 PORT = 8080
+
+# --recommended: the configuration that was actually measured on T4 x2
+# (KAT-Coder-V2.5-Dev, i1 imatrix Q5_K_M, 131k context, ~50-60 tok/s).
+RECOMMENDED = {
+    "url": ("https://huggingface.co/mradermacher/KAT-Coder-V2.5-Dev-i1-GGUF/"
+            "resolve/main/KAT-Coder-V2.5-Dev.i1-Q5_K_M.gguf"),
+    "size_gb": 24.73,
+    "ctx": DEFAULT_CTX,
+    "preset": "kat",
+    "min_ram_gb": 8.0,
+}
 
 
 # --------------------------------------------------------------------------- #
@@ -139,8 +178,94 @@ def kill_all(pattern):
     time.sleep(1)
 
 
+def running_procs(pattern):
+    """Real matching processes, or "" - never a shell's 'command not found'."""
+    if not shutil.which("pgrep"):
+        return ""
+    out = sh(f"pgrep -af '{pattern}' 2>/dev/null || true")
+    return "\n".join(line for line in out.splitlines() if line.strip())
+
+
 def port_in_use(port):
+    if not shutil.which("fuser"):
+        return False
     return str(port) in sh(f"fuser {port}/tcp 2>/dev/null || true")
+
+
+def ensure_dirs(*paths):
+    for p in paths:
+        os.makedirs(p, exist_ok=True)
+
+
+def free_gb(path=WORK_DIR):
+    try:
+        return shutil.disk_usage(path).free / 1e9
+    except OSError:
+        return 0.0
+
+
+def ram_available_gb():
+    """MemAvailable from /proc/meminfo (Linux/Kaggle only)."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 1024 / 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0.0
+
+
+def gguf_ok(path, min_mb=1):
+    """A real GGUF file starts with the ASCII magic 'GGUF'."""
+    try:
+        if os.path.getsize(path) < min_mb * 1024 * 1024:
+            return False
+        with open(path, "rb") as f:
+            return f.read(4) == b"GGUF"
+    except OSError:
+        return False
+
+
+def internet_ok(timeout=10):
+    for url in ("https://huggingface.co", "https://github.com"):
+        try:
+            urllib.request.urlopen(url, timeout=timeout).close()
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def need_internet(what):
+    """Fail with an actionable message instead of a urllib traceback."""
+    if internet_ok():
+        return
+    raise SystemExit(
+        f"Internet is off, but {what} needs a download.\n"
+        "  Kaggle: Settings -> Internet -> On (it resets to Off on new sessions)\n"
+        "  Or attach the model as a private dataset under /kaggle/input so that\n"
+        "  no download is needed at all."
+    )
+
+
+SHARD_RE = re.compile(r"-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.I)
+
+
+def shard_index(path):
+    """(index, total) for a split GGUF filename, else None."""
+    m = SHARD_RE.search(os.path.basename(path))
+    return (int(m.group("idx")), int(m.group("total"))) if m else None
+
+
+def shard_siblings(path):
+    """All parts of a split GGUF that live next to `path`."""
+    info = shard_index(path)
+    if not info:
+        return [path]
+    idx, total = info
+    root = path[: -len(f"-{idx:05d}-of-{total:05d}.gguf")]
+    return [f"{root}-{i:05d}-of-{total:05d}.gguf" for i in range(1, total + 1)]
 
 
 # --------------------------------------------------------------------------- #
@@ -150,51 +275,85 @@ def download(url, dest):
     if os.path.exists(dest) and os.path.getsize(dest) > 1_000_000:
         log(f"  cached: {os.path.basename(dest)}")
         return
+    need_internet(f"downloading {os.path.basename(dest)}")
     log(f"  downloading {os.path.basename(dest)} ...")
     urllib.request.urlretrieve(url, dest)
     log(f"  got {os.path.getsize(dest) / 1e6:.0f} MB")
 
 
-def ensure_toolchain(build):
-    """Download + extract llama.cpp CUDA build AND its cudart archive."""
-    os.makedirs(LLAMA_DIR, exist_ok=True)
-    base = f"https://github.com/ggml-org/llama.cpp/releases/download/{build}/"
-
-    names = [
-        f"llama-{build}-bin-ubuntu-cuda-12.8-x64.tar.gz",
-        f"cudart-llama-{build}-bin-ubuntu-cuda-12.8-x64.tar.gz",
-    ]
-
-    for name in names:
-        path = os.path.join(WORK_DIR, name)
-        download(base + name, path)
-        # ALWAYS extract: a stale `if not found: skip` guard is what left us
-        # without the CUDA libs in the first place.
-        with tarfile.open(path) as t:
-            if hasattr(tarfile, "data_filter"):
-                t.extractall(LLAMA_DIR, filter="data")
-            else:
-                t.extractall(LLAMA_DIR)
-
+def find_toolchain():
+    """(server, cuda_backend, cudart_dirs) if a usable build is already on disk."""
     servers = glob.glob(os.path.join(LLAMA_DIR, "**/llama-server"), recursive=True)
-    if not servers:
-        raise SystemExit("llama-server not found after extraction")
-    server = servers[0]
-
     backends = glob.glob(os.path.join(LLAMA_DIR, "**/libggml-cuda.so"), recursive=True)
-    if not backends:
-        raise SystemExit(
-            "libggml-cuda.so missing: this is a CPU-only build.\n"
-            "Use the ubuntu-cuda-12.8-x64 archive, not the plain ubuntu-x64 one."
-        )
-
-    # the cudart archive extracts into a subdirectory -> find it explicitly
     lib_dirs = sorted(
         {os.path.dirname(p) for p in
          glob.glob(os.path.join(WORK_DIR, "**/libcudart.so.12*"), recursive=True)}
     )
-    if not lib_dirs:
-        raise SystemExit("libcudart.so.12 not found anywhere under /kaggle/temp")
+    if servers and backends and lib_dirs:
+        return servers[0], backends[0], lib_dirs
+    return None
+
+
+def archive_ready(path, min_mb):
+    """A cached tarball is only reusable if it is plausibly complete."""
+    if not os.path.exists(path):
+        return False
+    if os.path.getsize(path) < min_mb * 1024 * 1024:
+        log(f"  {os.path.basename(path)} looks truncated, fetching again")
+        os.remove(path)
+        return False
+    return True
+
+
+def ensure_toolchain(build):
+    """Make sure a working CUDA build of llama.cpp is on disk.
+
+    Fast path: if llama-server, libggml-cuda.so and the CUDA 12 runtime are all
+    present, nothing is downloaded or extracted. That is what makes a re-run
+    inside the same session take seconds instead of minutes.
+    """
+    ensure_dirs(LLAMA_DIR)
+
+    found = find_toolchain()
+    if found:
+        server, backend, lib_dirs = found
+        log(f"  reusing cached build: {server}")
+    else:
+        need_internet("the llama.cpp build")
+        base = f"https://github.com/ggml-org/llama.cpp/releases/download/{build}/"
+        # (archive name, minimum sane size in MB)
+        specs = [
+            (f"llama-{build}-bin-ubuntu-cuda-12.8-x64.tar.gz", 150),
+            (f"cudart-llama-{build}-bin-ubuntu-cuda-12.8-x64.tar.gz", 300),
+        ]
+        for name, min_mb in specs:
+            path = os.path.join(WORK_DIR, name)
+            if not archive_ready(path, min_mb):
+                download(base + name, path)
+            log(f"  extracting {name} ...")
+            with tarfile.open(path) as t:
+                if hasattr(tarfile, "data_filter"):
+                    t.extractall(LLAMA_DIR, filter="data")
+                else:
+                    t.extractall(LLAMA_DIR)
+
+        if not glob.glob(os.path.join(LLAMA_DIR, "**/libggml-cuda.so"), recursive=True):
+            raise SystemExit(
+                "libggml-cuda.so missing: this is a CPU-only build.\n"
+                "Use the ubuntu-cuda-12.8-x64 archive, not the plain ubuntu-x64 one."
+            )
+
+        found = find_toolchain()
+        if not found:
+            raise SystemExit(
+                "llama.cpp unpacked but no usable build was found.\n"
+                "Delete /kaggle/temp/llama and /kaggle/temp/*.tar.gz, then re-run."
+            )
+        server, backend, lib_dirs = found
+
+    if not os.access(server, os.X_OK):
+        os.chmod(server, 0o755)
+        log("  fixed executable bit on llama-server")
 
     env = dict(os.environ)
     env["LD_LIBRARY_PATH"] = os.pathsep.join(
@@ -203,12 +362,12 @@ def ensure_toolchain(build):
 
     missing = sh(
         f"LD_LIBRARY_PATH='{env['LD_LIBRARY_PATH']}' "
-        f"ldd {backends[0]} | grep 'not found' || true"
+        f"ldd {backend} | grep 'not found' || true"
     ).strip()
     if missing:
         raise SystemExit(
             "CUDA backend still cannot load:\n" + missing +
-            "\nFix: install the missing CUDA 12 libs, or use the cuda-13.5 build."
+            "\nFix: install the missing CUDA 12 libs, or use a newer --build."
         )
 
     log("  CUDA backend resolves all libraries OK")
@@ -229,17 +388,58 @@ def remote_size(url):
         return 0
 
 
-def download_files(urls, dest_dir):
-    """Fetch .gguf files with curl (-f so HTTP errors don't save an error page)."""
-    os.makedirs(dest_dir, exist_ok=True)
+def download_files(urls, dest_dir, size_hints=None):
+    """Fetch .gguf files: resumable, size-checked, magic-byte verified.
+
+    `size_hints` maps a filename to its known byte size. It is used only when
+    the server refuses to answer HEAD, so the disk pre-check and the post-
+    download size check still work.
+    """
+    ensure_dirs(dest_dir)
+    size_hints = size_hints or {}
+
+    todo = []
     for url in urls:
         name = url.split("?")[0].rstrip("/").split("/")[-1]
+        if not name.lower().endswith(".gguf"):
+            raise SystemExit(
+                f"--download expects a direct .gguf link, got: {url}\n"
+                "Wrong filenames on HuggingFace return a small HTML page."
+            )
         dest = os.path.join(dest_dir, name)
-        expected = remote_size(url)
+        expected = remote_size(url) or size_hints.get(name, 0)
 
         if os.path.exists(dest) and expected and os.path.getsize(dest) == expected:
             log(f"  cached: {name} ({expected / 1e9:.2f} GB)")
             continue
+        todo.append((url, name, dest, expected))
+
+    if not todo:
+        return
+
+    # fail before a 25 GB transfer, not halfway through it
+    missing_bytes = 0
+    for _u, _n, dest, expected in todo:
+        have = os.path.getsize(dest) if os.path.exists(dest) else 0
+        missing_bytes += max(0, (expected or 0) - have)
+    if missing_bytes:
+        free = free_gb(dest_dir)
+        if free * 1e9 < missing_bytes * 1.05:
+            raise SystemExit(
+                f"Not enough disk: need {missing_bytes / 1e9:.1f} GB, "
+                f"have {free:.1f} GB free in {dest_dir}.\n"
+                "Free space with --clean, or choose a smaller quant."
+            )
+        log(f"  {missing_bytes / 1e9:.1f} GB to fetch, {free:.0f} GB free")
+
+    need_internet("downloading a model")
+
+    for url, name, dest, expected in todo:
+        if expected and os.path.exists(dest) and os.path.getsize(dest) > expected:
+            log(f"  {name} is bigger than expected, starting over")
+            os.remove(dest)
+        if expected and os.path.exists(dest):
+            log(f"  resuming {name} at {os.path.getsize(dest) / 1e9:.2f} GB")
 
         log(f"  downloading {name} ...")
         rc = subprocess.call(
@@ -249,7 +449,8 @@ def download_files(urls, dest_dir):
         if rc != 0:
             raise SystemExit(
                 f"download failed: {url}\n"
-                "A 404 usually means the filename is wrong (check dots vs dashes)."
+                "A 404 usually means the filename is wrong (dots vs dashes).\n"
+                "Re-run to resume; the partial file is kept."
             )
 
         got = os.path.getsize(dest)
@@ -258,16 +459,47 @@ def download_files(urls, dest_dir):
                 f"size mismatch for {name}: got {got}, expected {expected}.\n"
                 "Re-run to resume; if it keeps failing the file is truncated."
             )
+        if not gguf_ok(dest):
+            raise SystemExit(
+                f"{name} is not a valid GGUF (bad magic bytes).\n"
+                "The URL probably served an HTML page. Check the filename."
+            )
         log(f"  got {name} ({got / 1e9:.2f} GB)")
 
 
 # --------------------------------------------------------------------------- #
 # model discovery
 # --------------------------------------------------------------------------- #
+def validate_model(path):
+    """Reject wrong shard numbers, incomplete shard sets and truncated files."""
+    info = shard_index(path)
+    if info:
+        idx, total = info
+        if idx != 1:
+            first = shard_siblings(path)[0]
+            raise SystemExit(
+                f"{os.path.basename(path)} is shard {idx} of {total}.\n"
+                f"Point --model at shard 1: {first}\n"
+                "llama.cpp loads the remaining shards from the same folder."
+            )
+        missing = [p for p in shard_siblings(path) if not os.path.exists(p)]
+        if missing:
+            raise SystemExit(
+                "incomplete split GGUF - missing:\n  " + "\n  ".join(missing) +
+                "\nDownload every shard into the same folder."
+            )
+    if not gguf_ok(path):
+        raise SystemExit(
+            f"not a valid GGUF (bad magic bytes or truncated):\n  {path}\n"
+            "Re-run with --download <url> to repair it."
+        )
+    return path
+
+
 def find_model(explicit):
     if explicit:
         if os.path.exists(explicit):
-            return explicit
+            return validate_model(explicit)
         # The path may not match what --download actually saved (it keeps the
         # HuggingFace filename). Try the same basename anywhere under WORK_DIR,
         # then fall back to the only cached model if there is exactly one.
@@ -276,7 +508,7 @@ def find_model(explicit):
         )
         if len(same) == 1:
             log(f"  --model {explicit} not found; using {same[0]}")
-            return same[0]
+            return validate_model(same[0])
         if len(same) > 1:
             raise SystemExit(
                 f"{len(same)} files are named {os.path.basename(explicit)}:\n"
@@ -287,7 +519,7 @@ def find_model(explicit):
         if len(cached) == 1:
             log(f"  --model {explicit} not found; using the only cached model:")
             log(f"    {cached[0]}")
-            return cached[0]
+            return validate_model(cached[0])
         raise SystemExit(
             f"model not found: {explicit}\n"
             f"{len(cached)} .gguf file(s) are cached - see --list-models"
@@ -301,20 +533,27 @@ def find_model(explicit):
             break
 
     if hits:
+        # shards 2..N are useless as an entry point, and a truncated file would
+        # fail later with a confusing error, so filter both out here.
+        starts = [p for p in hits if not (shard_index(p) and shard_index(p)[0] != 1)]
+        starts = [p for p in starts if gguf_ok(p)] or starts
+        hits = starts or hits
         hits.sort(key=lambda p: os.path.getsize(p), reverse=True)
         if len(hits) > 1:
             log(f"  {len(hits)} .gguf files found, using the largest:")
             for p in hits[:6]:
                 log(f"    {os.path.getsize(p) / 1e9:6.2f} GB  {p}")
             log("  (pass --model /path/to/file.gguf to pick a different one)")
-        return hits[0]
+        return validate_model(hits[0])
 
     raise SystemExit(
         "No .gguf found.\n"
-        "Best practice: upload the model as a PRIVATE Kaggle dataset and attach it;\n"
-        "it then appears under /kaggle/input/<dataset>/*.gguf.\n"
-        "Or pass --model /path/to/model.gguf\n"
-        "Or fetch one now: --download <huggingface resolve URL>"
+        "Fastest fix:   --recommended   (downloads the proven KAT Q5_K_M)\n"
+        "Other options:\n"
+        "  upload the model as a PRIVATE Kaggle dataset and attach it; it appears\n"
+        "  under /kaggle/input/<dataset>/*.gguf\n"
+        "  or pass --model /path/to/model.gguf\n"
+        "  or fetch one:  --download <huggingface resolve URL>"
     )
 
 
@@ -400,15 +639,31 @@ def build_server_cmd(server, model, ctx, alias, opts):
 
 
 def start_server(server, env, model, ctx, alias, opts):
+    was_running = running_procs("llama-server")
     kill_all("llama-server")
     if port_in_use(PORT):
+        owner = sh(f"ss -ltnp 2>/dev/null | grep ':{PORT} ' || true").strip()
+        log(f"  port {PORT} is busy" + (f": {owner}" if owner else ""))
         sh(f"fuser -k {PORT}/tcp 2>/dev/null; true")
         time.sleep(2)
+        if port_in_use(PORT):
+            raise SystemExit(
+                f"port {PORT} is still held by another process.\n"
+                f"Find it with:  !ss -ltnp | grep {PORT}"
+            )
 
     gpu = sh("nvidia-smi --query-gpu=name --format=csv,noheader || true").strip()
     if not gpu:
-        raise SystemExit("No GPU visible: attach 'GPU T4 x2' to this notebook.")
+        raise SystemExit(
+            "No GPU visible.\n"
+            "Kaggle: Settings -> Accelerator -> GPU T4 x2, then start the session."
+        )
     log(f"  GPU: {gpu.replace(chr(10), ', ')}")
+    ram = ram_available_gb()
+    if ram:
+        log(f"  RAM available: {ram:.1f} GB")
+        if ram < RECOMMENDED["min_ram_gb"]:
+            log("  WARNING: very little free RAM - the model may fail to load.")
 
     cmd = build_server_cmd(server, model, ctx, alias, opts)
 
@@ -462,6 +717,8 @@ def start_server(server, env, model, ctx, alias, opts):
         raise SystemExit("timed out waiting for the server to listen")
 
     log("  server is listening on 0.0.0.0:%d OK" % PORT)
+    if was_running:
+        log("  (replaced the previous instance)")
 
     # verify the GPU is actually being used
     used = sh("nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits || true")
@@ -471,6 +728,8 @@ def start_server(server, env, model, ctx, alias, opts):
         log("           Check `--status`; expect 10+ GB per card.")
     else:
         log(f"  VRAM in use: {', '.join(str(m) + ' MiB' for m in mibs)} OK")
+        if len(mibs) >= 2 and max(mibs) / max(1, min(mibs)) > 3:
+            log("  WARNING: very uneven split across cards; check --tensor-split.")
     return proc
 
 
@@ -479,12 +738,16 @@ def start_server(server, env, model, ctx, alias, opts):
 # --------------------------------------------------------------------------- #
 def start_tunnel():
     cf = os.path.join(WORK_DIR, "cloudflared")
+    if os.path.exists(cf) and os.path.getsize(cf) < 10_000_000:
+        log("  cached cloudflared is incomplete, fetching again")
+        os.remove(cf)
     if not os.path.exists(cf):
+        need_internet("downloading cloudflared")
         log("  downloading cloudflared ...")
         urllib.request.urlretrieve(
             "https://github.com/cloudflare/cloudflared/releases/latest/download/"
             "cloudflared-linux-amd64", cf)
-        os.chmod(cf, 0o755)
+    os.chmod(cf, 0o755)
 
     kill_all("cloudflared")
     logf = open(TUNNEL_LOG, "w")
@@ -517,11 +780,15 @@ def start_tunnel():
 # status / stop
 # --------------------------------------------------------------------------- #
 def cmd_status():
-    ps = sh("pgrep -af 'llama-server|cloudflared' || true").strip()
+    ps = running_procs("llama-server|cloudflared")
     print("processes:\n" + (ps or "  none"))
     print("\nGPU:")
     print(sh("nvidia-smi --query-gpu=index,memory.used,utilization.gpu "
              "--format=csv || true").strip())
+    cached = glob.glob(os.path.join(WORK_DIR, "**/*.gguf"), recursive=True)
+    print(f"\ncached models: {len(cached)} "
+          f"({sum(os.path.getsize(p) for p in cached) / 1e9:.1f} GB)   "
+          f"free disk: {free_gb():.0f} GB   RAM: {ram_available_gb():.1f} GB")
     if os.path.exists(SERVER_LOG):
         print("\nserver.log (tail):")
         print("\n".join(open(SERVER_LOG, errors="replace").read().splitlines()[-8:]))
@@ -535,6 +802,8 @@ def cmd_status():
         f"-H 'Authorization: Bearer {API_KEY}' http://127.0.0.1:{PORT}/v1/models"
     ).strip()
     print(f"local /v1/models: HTTP {code}" + ("  (alive)" if code == "200" else "  (dead)"))
+    if code != "200":
+        print("  start it with:  !python kat_setup.py --recommended")
 
 
 def cmd_clean():
@@ -557,9 +826,14 @@ def cmd_clean():
 
 
 def cmd_stop():
+    running = running_procs("llama-server|cloudflared")
+    if not running:
+        log("nothing to stop: no llama-server and no cloudflared running")
+        return
     kill_all("llama-server")
     kill_all("cloudflared")
     log("stopped llama-server and cloudflared")
+    log("the Kaggle session keeps burning GPU hours - use Stop Session when done")
 
 
 # --------------------------------------------------------------------------- #
@@ -572,10 +846,14 @@ def main():
     )
     ap.add_argument("--model", help="path to .gguf (auto-detected if omitted)")
     ap.add_argument("--build", default=DEFAULT_BUILD, help="llama.cpp release tag")
-    ap.add_argument("--ctx", type=int, default=131072, help="context size")
+    ap.add_argument("--ctx", type=int, default=None,
+                    help=f"context size (default {DEFAULT_CTX})")
     ap.add_argument("--alias", default=ALIAS, help="model name clients must send")
-    ap.add_argument("--preset", choices=sorted(PRESETS), default="kat",
+    ap.add_argument("--preset", choices=sorted(PRESETS), default=None,
                     help="model-family flags (default: kat)")
+    ap.add_argument("--recommended", action="store_true",
+                    help="use the measured T4x2 config: KAT-Coder-V2.5 Q5_K_M, "
+                         "ctx 131072 (downloads it if missing)")
     ap.add_argument("--no-kv-offload", action="store_true",
                     help="keep KV cache in RAM (use if you hit GPU OOM)")
 
@@ -610,9 +888,26 @@ def main():
 
     args = ap.parse_args()
 
-    # /kaggle/temp does not exist on a brand-new session, so create it before
-    # anything (including --status) touches a path under it.
-    os.makedirs(WORK_DIR, exist_ok=True)
+    # /kaggle/temp does not exist on a brand-new session, so create every path
+    # before anything (including --status) touches it.
+    ensure_dirs(WORK_DIR, MODELS_DIR, args.model_dir)
+
+    # size fallbacks: used only if HuggingFace refuses to answer HEAD
+    size_hints = {
+        RECOMMENDED["url"].split("/")[-1]: int(RECOMMENDED["size_gb"] * 1e9)
+    }
+
+    # resolve defaults that depend on --recommended
+    if args.ctx is None:
+        args.ctx = RECOMMENDED["ctx"] if args.recommended else DEFAULT_CTX
+    if args.preset is None:
+        args.preset = RECOMMENDED["preset"] if args.recommended else "kat"
+    if args.recommended:
+        urls = [RECOMMENDED["url"]] + (args.download or [])
+        args.download = urls
+        if not args.model:
+            args.model = os.path.join(args.model_dir,
+                                      RECOMMENDED["url"].split("/")[-1])
 
     if args.list_models:
         cmd_list_models()
@@ -629,7 +924,10 @@ def main():
 
     if args.download:
         log("[download]")
-        download_files(args.download, args.model_dir)
+        download_files(args.download, args.model_dir, size_hints)
+        log(f"  files are in {args.model_dir}")
+
+    log(f"environment: disk {free_gb():.0f} GB free, RAM {ram_available_gb():.1f} GB free")
 
     log("[1/4] toolchain")
     server, env = ensure_toolchain(args.build)
@@ -649,6 +947,17 @@ def main():
         f"curl -s -o /dev/null -w '%{{http_code}}' -m 120 "
         f"-H 'Authorization: Bearer {API_KEY}' http://127.0.0.1:{PORT}/v1/models"
     ).strip()
+    if code != "200":
+        log("  self-test /v1/models failed, waiting up to 2 more minutes")
+        for _ in range(12):
+            time.sleep(10)
+            code = sh(
+                f"curl -s -o /dev/null -w '%{{http_code}}' -m 30 "
+                f"-H 'Authorization: Bearer {API_KEY}' "
+                f"http://127.0.0.1:{PORT}/v1/models"
+            ).strip()
+            if code == "200":
+                break
     log(f"  self-test /v1/models -> HTTP {code}")
     if code != "200":
         raise SystemExit(

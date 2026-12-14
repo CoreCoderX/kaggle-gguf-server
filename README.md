@@ -6,13 +6,75 @@ Claude Code, or any OpenAI-compatible client through a Cloudflare tunnel.
 One script, standard library only, no `pip install`. It handles the toolchain,
 GPU offload, verification and tunnel for you.
 
+## Quick start: one cell, everything
+
+Create a Kaggle notebook, set **Accelerator -> GPU T4 x2** and
+**Internet -> On**, then paste this into a cell and run it:
+
 ```python
-!python kat_setup.py
+import os, subprocess, urllib.request
+
+SETUP = "/kaggle/temp/kat_setup.py"
+os.makedirs("/kaggle/temp", exist_ok=True)
+
+try:
+    urllib.request.urlretrieve(
+        "https://raw.githubusercontent.com/CoreCoderX/kaggle-gguf-server/main/kat_setup.py",
+        SETUP)
+except Exception as e:
+    raise SystemExit(f"could not fetch kat_setup.py ({e}). "
+                     "Turn on Settings -> Internet and run the cell again.")
+
+subprocess.run(["python", SETUP, "--recommended"], check=False)
+```
+
+That is the whole server side. `--recommended` is the configuration measured on
+T4 x2: **KAT-Coder-V2.5-Dev i1-Q5_K_M, 131072 context, ~50-60 tok/s.**
+
+What it does, in order:
+
+| Step | What happens |
+|---|---|
+| 1 | Creates `/kaggle/temp` if the session is brand new |
+| 2 | Downloads the CUDA 12.8 llama.cpp build + its cudart archive (skipped when present) |
+| 3 | Downloads `KAT-Coder-V2.5-Dev.i1-Q5_K_M.gguf`, 24.73 GB (skipped when cached) |
+| 4 | Verifies file size *and* GGUF magic bytes before trusting the file |
+| 5 | Loads all layers across both T4s at 131072 context |
+| 6 | Starts the Cloudflare tunnel, then requires `/v1/models` to return 200 |
+| 7 | Runs a warm-up generation so your first message is fast |
+| 8 | Prints `READY`, the base URL and the `update-kat-url.ps1` command |
+
+Expected time: **~10 min** on a brand-new session (24.7 GB download + load +
+warm-up), **~5 min** when the model is already on disk, **seconds** if the
+server is already running.
+
+Re-running is safe. Every step checks first and only does what is missing:
+
+| Situation | Behaviour |
+|---|---|
+| Brand-new session, no `/kaggle/temp` | Creates it, downloads everything |
+| Same session, model cached | Skips both downloads, goes straight to load |
+| Server already running | Stops the old instance, starts the new one |
+| Port 8080 held by something else | Reports the owner, kills it, verifies it is free |
+| Partial / truncated `.gguf` | Resumes with `curl -C -`, then checks size and magic bytes |
+| `.gguf` that is really an HTML 404 page | Rejected before llama.cpp sees it |
+| Split model, wrong shard passed | Tells you to pass shard `-00001-of-` |
+| Split model, shard missing | Lists the missing parts |
+| Cached tarball or `cloudflared` truncated | Deletes and re-fetches it |
+| **Internet switched Off** | Stops immediately with the Settings -> Internet instruction |
+| Not enough disk for the download | Fails before transferring 25 GB, tells you how much short |
+| No GPU attached | Stops before loading, names the accelerator to pick |
+| `--model` path that does not exist | Falls back to the same filename, then to the only cached model |
+
+Then point your client at the printed URL:
+
+```powershell
+.\update-kat-url.ps1 https://<the-url-it-printed>
 ```
 
 This repo is model-agnostic: it works with any `.gguf`. The worked example
-throughout is a 35B-A3B MoE in Q4_K_M, but you only change the download URL and
-the `--alias`.
+throughout is KAT-Coder-V2.5 (35B-A3B MoE) in Q5_K_M, but you only change the
+download URL and the `--alias`.
 
 ---
 
@@ -59,7 +121,7 @@ What it cannot do for you (one-time manual steps, described below):
 |---|---|
 | Kaggle account | Phone-verified, so GPU is enabled |
 | Kaggle GPU access | Notebook settings -> Accelerator -> **GPU T4 x2** |
-| Model file | A `.gguf` (Q4_K_M or smaller for 2 x T4) |
+| Model file | A `.gguf` that fits 30 GiB of VRAM (`--recommended` fetches Q5_K_M) |
 | Local machine | OpenCode installed, plus PowerShell if on Windows |
 
 ### Get the model into the session
@@ -68,57 +130,58 @@ There are two ways. `kat_setup.py` finds either one automatically.
 
 **Option A - download it in the notebook (fastest to start, no upload).**
 
-This is the working example already used with this exact model:
+`--recommended` does this for you. This is the exact URL and size it uses, in
+case you want to fetch it yourself:
 
 ```python
 import os, subprocess
 
-os.makedirs("/kaggle/temp/kat", exist_ok=True)
+os.makedirs("/kaggle/temp/models/manual", exist_ok=True)
 
-url = ("https://huggingface.co/mradermacher/"
-       "KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED-i1-GGUF/"
-       "resolve/main/"
-       "KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED.i1-Q4_K_M.gguf")
+url = ("https://huggingface.co/mradermacher/KAT-Coder-V2.5-Dev-i1-GGUF/"
+       "resolve/main/KAT-Coder-V2.5-Dev.i1-Q5_K_M.gguf")
 
 subprocess.run(["curl", "-L", "-f", "--retry", "5", "-C", "-", "--progress-bar",
-                "-o", "/kaggle/temp/kat/kat-q4km.gguf", url], check=True)
+                "-o", "/kaggle/temp/models/manual/KAT-Coder-V2.5-Dev.i1-Q5_K_M.gguf", url],
+               check=True)
 
-# sanity check: this file is exactly 21,713,464,000 bytes
-sz = os.path.getsize("/kaggle/temp/kat/kat-q4km.gguf")
-print(sz, "OK" if sz == 21713464000 else "WRONG - see note below")
+# sanity check: this file is exactly 24,729,131,840 bytes
+sz = os.path.getsize("/kaggle/temp/models/manual/KAT-Coder-V2.5-Dev.i1-Q5_K_M.gguf")
+print(sz, "OK" if sz == 24729131840 else "WRONG - see note below")
 ```
 
 Note the `-f` flag: without it, an HTTP error writes a tiny error page into the
 `.gguf` file and the download looks like it "succeeded". Check the size, always.
+`kat_setup.py --recommended` does the same check plus a `GGUF` magic-byte test.
 
-Filename gotcha: the repo is `...-ABLITERATED-i1-GGUF` but the **file** inside it
-is `...ABLITERATED.i1-Q4_K_M.gguf` - a dot before `i1`, not a hyphen. A wrong
-filename returns `404` with a 15-byte body, so the file ends up 15 bytes.
+Filename gotcha: the repo is `...-i1-GGUF` but the **file** inside it is
+`...Dev.i1-Q5_K_M.gguf` - a dot before `i1`, not a hyphen. A wrong filename
+returns `404` with a 15-byte body, so the file ends up 15 bytes.
 
 How that URL is built, piece by piece:
 
 ```
-https://huggingface.co/mradermacher/KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED-i1-GGUF/resolve/main/KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED.i1-Q4_K_M.gguf
-                      |------------- user -------------||---------------- repo ----------------||------------------------------- file -------------------------------|
+https://huggingface.co/mradermacher/KAT-Coder-V2.5-Dev-i1-GGUF/resolve/main/KAT-Coder-V2.5-Dev.i1-Q5_K_M.gguf
+                      |------------- user -------------||---------- repo ----------||--------------- file ---------------|
 ```
 
 - `user` = HuggingFace author (`mradermacher`)
 - `repo` = the GGUF repo (`...-i1-GGUF`)
 - `file` = the exact `.gguf` inside it; open the repo's **Files and versions**
-  tab to copy it. Quant suffixes such as `Q4_K_M` must match exactly.
+  tab to copy it. Quant suffixes such as `Q5_K_M` must match exactly.
 - Using a different model? Only those three parts change; `resolve/main` and the
   rest of the URL stay the same.
 - `-C -` resumes a broken download; re-running the cell is safe.
 - Needs **Internet -> On** and HuggingFace reachable.
 - `/kaggle/temp` is wiped on every new session, so this re-downloads each time
-  (a 20 GB model takes a few minutes).
-- Always check the size with `ls -lh` before starting. A partial download loads
-  as a broken model.
+  (24.7 GB takes a few minutes).
+- Always check the size before starting. A partial download loads as a broken
+  model.
 
 **Option B - upload it once as a private dataset (survives restarts).**
 
 1. Kaggle -> **Datasets** -> **New Dataset**.
-2. Upload `kat-q4km.gguf`.
+2. Upload `KAT-Coder-V2.5-Dev.i1-Q5_K_M.gguf`.
 3. Visibility: **Private**.
 4. Create. Then in the notebook: **Add Input** -> your dataset.
 5. The file appears under `/kaggle/input/<dataset-slug>/`.
@@ -127,7 +190,7 @@ Concrete example: if you name the dataset `kat-model`, the slug is `kat-model`
 and the path is:
 
 ```
-/kaggle/input/kat-model/kat-q4km.gguf
+/kaggle/input/kat-model/KAT-Coder-V2.5-Dev.i1-Q5_K_M.gguf
 ```
 
 The `<dataset-slug>` in the path is the dataset name as Kaggle shows it in the
@@ -149,8 +212,8 @@ Every `<...>` has a real value from this setup. Substitute yours where different
 | Placeholder | Meaning | Value used here |
 |---|---|---|
 | `<user>` | HuggingFace author | `mradermacher` |
-| `<repo>` | HuggingFace GGUF repo | `KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED-i1-GGUF` |
-| `<file>` | exact `.gguf` filename in the repo | `KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED.i1-Q4_K_M.gguf` |
+| `<repo>` | HuggingFace GGUF repo | `KAT-Coder-V2.5-Dev-i1-GGUF` |
+| `<file>` | exact `.gguf` filename in the repo | `KAT-Coder-V2.5-Dev.i1-Q5_K_M.gguf` |
 | `<dataset-slug>` | Kaggle dataset folder under `/kaggle/input` | `kat-model` |
 | `<new-url>` | tunnel URL printed by `kat_setup.py` | `https://example-words-here.trycloudflare.com` |
 | model alias | name clients send in requests | `kat-coder-v2.5` |
@@ -171,32 +234,39 @@ Every `<...>` has a real value from this setup. Substitute yours where different
 
 ## Start
 
-In a notebook cell:
+In a notebook cell, after `kat_setup.py` exists (see Quick start):
 
 ```python
-!python kat_setup.py
+!python kat_setup.py --recommended
 ```
+
+Drop `--recommended` to serve whatever `.gguf` is already cached instead
+(`/kaggle/input/**` first, then `/kaggle/temp/**`, largest file wins).
 
 What it does, in order:
 
-1. Downloads the **CUDA 12.8** llama.cpp build and its matching `cudart-...`
-   archive.
-2. Extracts both, locates the directory the CUDA runtime libraries landed in,
-   and puts it on `LD_LIBRARY_PATH`.
-3. Runs `ldd` and refuses to start if any CUDA library is still unresolved.
-4. Finds the `.gguf` (dataset under `/kaggle/input`, or a download in
-   `/kaggle/temp`).
-5. Launches `llama-server` with all layers on GPU, split across both T4s.
-6. Waits for `listening on http`, then checks that VRAM is actually in use.
-7. Starts a Cloudflare quick tunnel and prints the public URL.
-8. Calls `/v1/models` itself and refuses to print `READY` unless it gets `200`.
-9. Runs one warm-up generation. The **first** generation after loading takes
-   **2-3 minutes** on T4 (graph build + page-cache faults on the mmap'd
-   weights); every request after it is fast. That cost is paid here, so the
-   next `READY` means your first message is actually fast. Skip with
-   `--no-warmup`.
+1. Checks what is already on disk: a usable CUDA build, the model, the
+   `cloudflared` binary. Anything present is reused, not re-downloaded.
+2. Downloads the **CUDA 12.8** llama.cpp build and its matching `cudart-...`
+   archive when they are missing, then extracts them.
+3. Locates the directory the CUDA runtime libraries landed in and puts it on
+   `LD_LIBRARY_PATH`.
+4. Runs `ldd` and refuses to start if any CUDA library is still unresolved.
+5. Finds the `.gguf` and validates it: size, `GGUF` magic bytes, and for split
+   models that shard 1 was passed and every sibling exists.
+6. Launches `llama-server` with all layers on GPU, split across both T4s.
+7. Waits for `listening on http`, then checks that VRAM is actually in use.
+8. Starts a Cloudflare quick tunnel and prints the public URL.
+9. Calls `/v1/models` itself and refuses to print `READY` unless it gets `200`.
+10. Runs one warm-up generation. The **first** generation after loading takes
+    **2-3 minutes** on T4 (graph build + page-cache faults on the mmap'd
+    weights); every request after it is fast. That cost is paid here, so the
+    next `READY` means your first message is actually fast. Skip with
+    `--no-warmup`.
 
-Expect **2-4 minutes**, mostly model loading. You are done when you see:
+Expect **~10 minutes** on a brand-new session (24.7 GB download, load, warm-up),
+**~5 minutes** when the model is cached, seconds when the server is already up.
+You are done when you see:
 
 ```
 ==================================================================
@@ -216,16 +286,18 @@ is running. If the date is not today, it is stale.
 ### Useful flags
 
 ```python
+!python kat_setup.py --recommended         # everything: proven model + config
 !python kat_setup.py --status              # processes, GPU, log tail, tunnel URL
 !python kat_setup.py --stop                # stop server + tunnel
 !python kat_setup.py --ctx 16384           # smaller context (more headroom)
 !python kat_setup.py --no-kv-offload       # KV cache in RAM, for huge contexts
-!python kat_setup.py --model /kaggle/input/kat-model/kat-q4km.gguf
-!python kat_setup.py --model /kaggle/temp/kat/kat-q4km.gguf
+!python kat_setup.py --model /kaggle/input/kat-model/KAT-Coder-V2.5-Dev.i1-Q5_K_M.gguf
+!python kat_setup.py --model /kaggle/temp/models/manual/KAT-Coder-V2.5-Dev.i1-Q5_K_M.gguf
 !python kat_setup.py --alias my-model      # if your client expects another name
 
 !python kat_setup.py --list-models         # what .gguf files are cached
 !python kat_setup.py --clean               # delete every cached .gguf (keeps the build)
+!python kat_setup.py --recommended --no-warmup   # start faster, first reply slower
 !python kat_setup.py --preset qwen4        # Qwen4-35B-A3B flags (see below)
 !python kat_setup.py --download <url>      # fetch a .gguf, size-checked
 !python kat_setup.py --lora adapter.gguf:0.75
@@ -311,21 +383,47 @@ LoRA variant matters: use the **fused** `-v3-f16` file. The `-v3-unmerged-f16`
 file fails on llama.cpp's unsloth dynamic GGUFs with
 `LoRA tensor 'blk.0.attn_gate.weight' does not exist in base model`.
 
-### KAT v2.5, non-abliterated
+### Recommended model: KAT-Coder-V2.5 Dev, Q5_K_M
 
-If you want the unmodified weights instead of the abliterated derivative, the
-GGUF is published separately. Same architecture, same speed:
+`--recommended` uses exactly this, so you do not have to remember it:
 
-```python
-# https://huggingface.co/mradermacher/KAT-Coder-V2.5-Dev-i1-GGUF
-# KAT-Coder-V2.5-Dev.i1-Q4_K_M.gguf  = 21,166,758,720 bytes
-!python kat_setup.py \
-    --model /kaggle/temp/models/kat-normal/kat-normal-q4km.gguf --ctx 131072
+```
+mradermacher/KAT-Coder-V2.5-Dev-i1-GGUF
+  KAT-Coder-V2.5-Dev.i1-Q5_K_M.gguf   24.73 GB
 ```
 
-Pass `--model` explicitly: with several `.gguf` files cached, the script picks
-the **largest** one and will otherwise load a different model than you expect.
-`--list-models` shows everything that is cached.
+Measured on 2 x T4 with `-c 131072`, `-ctk q8_0 -ctv q8_0`:
+
+| Metric | Value |
+|---|---|
+| Weights | 23.0 GiB |
+| VRAM in use | ~26,600 MiB of 30,720 MiB |
+| Decode | 50-60 tok/s |
+| First token after warm-up | 1.5 s |
+| Warm-up (one-time, at startup) | 2-3 min |
+
+Why Q5_K_M and not bigger: **Q6_K does not fit.** At 131k context the KV cache
+plus compute buffers take ~2.5 GiB, and `bartowski` Q6_K is 28.0 GiB of weights,
+`mradermacher` Q6_K is 26.6 GiB - both leave under 1 GiB of headroom, which
+fails on load or on the first long conversation. Q5_K_M is the largest quant
+that fits with ~4 GiB to spare.
+
+Why non-abliterated: abliteration removes the refusal direction, which costs
+some reasoning accuracy. If you want that uncensored behaviour back, the exact
+twin is `KAT-Coder-V2.5-Dev-35B-A3B-MTP-ABLITERATED.i1-Q5_K_M.gguf` (25.35 GB,
+~1 GiB more VRAM) - same upgrade, keeps the abliterated weights.
+
+### Switching models
+
+The recommended section above is the proven configuration. If you already have
+a different KAT build cached, point `--model` at it explicitly - with several
+`.gguf` files present the script picks the **largest** one and will otherwise
+load a model you did not expect. `--list-models` shows everything that is cached.
+
+```python
+!python kat_setup.py \
+    --model /kaggle/temp/models/other-model.gguf --ctx 131072
+```
 
 
 ---
@@ -349,7 +447,7 @@ Every restart is the same three steps:
 | Step | Where | Do |
 |---|---|---|
 | 1 | Kaggle | Start Session |
-| 2 | Notebook cell | `!python kat_setup.py` |
+| 2 | Notebook cell | `!python kat_setup.py --recommended` |
 | 3 | Your PC | point OpenCode at the new URL |
 
 Quick tunnel URLs change on every restart. Use the helper with the URL the
@@ -380,7 +478,7 @@ Prefer doing it manually? Edit the `kaggle-kat` provider:
       },
       "models": {
         "kat-coder-v2.5": {
-          "name": "KAT-Coder V2.5 abliterated Q4",
+          "name": "KAT-Coder V2.5 Q5_K_M",
           "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
           "limit": { "context": 131072, "output": 32768 },
           "compatibility": { "maxTokensField": "max_tokens", "streamUsage": true }
@@ -419,6 +517,13 @@ First, always:
 | `server died` + `cudaMalloc failed` | Context too big for VRAM | `--ctx 16384` or `--no-kv-offload` |
 | VRAM 0 MiB while CPU is pegged | GPU backend not used | Re-run; the `ldd` line in the output says why |
 | `nvidia-smi` fine but ~0.5 tok/s | CPU inference | Same as above |
+| `not a valid GGUF` | Truncated file, or an HTML error page saved as `.gguf` | Re-run `--download`; it resumes and re-checks |
+| `is shard 2 of 3` | Passed a later shard of a split model | Pass the `-00001-of-` file |
+| `incomplete split GGUF` | Not every shard was downloaded | Download all parts into one folder |
+| `Not enough disk` | Model + build exceed free space | `--clean`, or pick a smaller quant |
+| `expects a direct .gguf link` | A repo page URL was pasted | Copy the `resolve/main/....gguf` link |
+| `Internet is off` | New session reset the setting | Settings -> Internet -> On |
+| `port 8080 is still held` | Another process owns the port | The message names it; kill it or restart the session |
 | Tunnel URL `ENOTFOUND` | Session or tunnel died | Restart session, re-run the script |
 | Reply empty, only thinking | Reasoning model + small `max_tokens` | Raise the limit to 512 or more |
 | `401` or a JSON `error` field | Missing API key header | `Authorization: Bearer sk-local` |
@@ -449,7 +554,7 @@ First, always:
   `--api-key sk-local`; change it if you care, and keep the URL private.
 - Keep the model dataset **private**.
 - Never commit the tunnel URL or key to a public repository.
-- This serves an abliterated model; treat its output as untrusted.
+- Treat model output as untrusted; it is a language model, not a verifier.
 
 ---
 
