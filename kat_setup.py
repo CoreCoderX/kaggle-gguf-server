@@ -514,6 +514,25 @@ def cmd_status():
     print(f"local /v1/models: HTTP {code}" + ("  (alive)" if code == "200" else "  (dead)"))
 
 
+def cmd_clean():
+    """Delete every cached .gguf under /kaggle/temp (the toolchain is kept)."""
+    hits = sorted(
+        glob.glob(os.path.join(WORK_DIR, "**/*.gguf"), recursive=True),
+        key=os.path.getsize, reverse=True,
+    )
+    if not hits:
+        print(f"no .gguf files under {WORK_DIR} - nothing to delete")
+        return
+    total = 0
+    for p in hits:
+        sz = os.path.getsize(p)
+        total += sz
+        os.remove(p)
+        print(f"deleted {sz / 1e9:7.2f} GB  {p}")
+    print(f"\nfreed {total / 1e9:.2f} GB")
+    print("kept: /kaggle/temp/llama (llama.cpp build, re-downloaded only if gone)")
+
+
 def cmd_stop():
     kill_all("llama-server")
     kill_all("cloudflared")
@@ -561,6 +580,8 @@ def main():
                     help="list cached .gguf files and exit")
     ap.add_argument("--no-warmup", action="store_true",
                     help="skip the warm-up generation (first request will be slow)")
+    ap.add_argument("--clean", action="store_true",
+                    help="delete every cached .gguf under /kaggle/temp, then exit")
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--stop", action="store_true")
 
@@ -572,6 +593,9 @@ def main():
 
     if args.list_models:
         cmd_list_models()
+        return
+    if args.clean:
+        cmd_clean()
         return
     if args.status:
         cmd_status()

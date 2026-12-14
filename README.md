@@ -225,6 +225,7 @@ is running. If the date is not today, it is stale.
 !python kat_setup.py --alias my-model      # if your client expects another name
 
 !python kat_setup.py --list-models         # what .gguf files are cached
+!python kat_setup.py --clean               # delete every cached .gguf (keeps the build)
 !python kat_setup.py --preset qwen4        # Qwen4-35B-A3B flags (see below)
 !python kat_setup.py --download <url>      # fetch a .gguf, size-checked
 !python kat_setup.py --lora adapter.gguf:0.75
