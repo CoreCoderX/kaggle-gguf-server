@@ -218,7 +218,14 @@ Every `<...>` has a real value from this setup. Substitute yours where different
 | `<dataset-slug>` | Kaggle dataset folder under `/kaggle/input` | `kat-model` |
 | `<new-url>` | tunnel URL printed by `kat_setup.py` | `https://example-words-here.trycloudflare.com` |
 | model alias | name clients send in requests | `kat-coder-v2.5` |
-| API key | value of `--api-key` in the script | `sk-local` |
+| API key | value of `--token` (default) or `--token <value>` | `sk-local` |
+
+`--token` is optional. Without it the bearer token stays `sk-local`, exactly
+as before. It accepts 1-256 characters from `A-Z a-z 0-9 . _ ~ + / = -`
+(no spaces or quotes, since the value is passed to `llama-server` and into
+printed `curl` commands). Use the same `--token` with `--status` and
+`--tunnel-only`; both authenticate against the local server, so a different
+token gets `401` and looks like a dead server. `--stop` needs no token.
 
 ---
 
@@ -296,6 +303,7 @@ is running. If the date is not today, it is stale.
 !python kat_setup.py --model /kaggle/input/kat-model/KAT-Coder-V2.5-Dev.i1-Q5_K_M.gguf
 !python kat_setup.py --model /kaggle/temp/models/manual/KAT-Coder-V2.5-Dev.i1-Q5_K_M.gguf
 !python kat_setup.py --alias my-model      # if your client expects another name
+!python kat_setup.py --recommended --token "sk-your-secret-token"   # custom bearer token
 
 !python kat_setup.py --list-models         # what .gguf files are cached
 !python kat_setup.py --clean               # delete every cached .gguf (keeps the build)
@@ -578,8 +586,15 @@ then run that named tunnel against `http://127.0.0.1:8080`.
 
 ## Security
 
-- The quick tunnel is a **public URL**. Your only protection is
-  `--api-key sk-local`; change it if you care, and keep the URL private.
+- The quick tunnel is a **public URL**. Your only protection is the bearer
+  token (`--token`, default `sk-local`). Set a long random value for anything
+  beyond a throwaway demo:
+  `!python kat_setup.py --recommended --token "$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"`
+  and pass the same `--token` to `--status`, `--tunnel-only`, and
+  `update-kat-url.ps1 -Token`.
+- `--token` is visible in `ps` output on the notebook host (it becomes
+  `llama-server --api-key ...`); this is a shared-machine hygiene limit, not a
+  reason to reuse a real API key.
 - Keep the model dataset **private**.
 - Never commit the tunnel URL or key to a public repository.
 - Treat model output as untrusted; it is a language model, not a verifier.
@@ -592,4 +607,4 @@ then run that named tunnel against `http://127.0.0.1:8080`.
 |---|---|
 | `kat_setup.py` | Start / stop / status script (this folder) |
 | `README.md` | This document |
-| `update-kat-url.ps1` | Rewrites the OpenCode provider URL after a restart |
+| `update-kat-url.ps1` | Rewrites the OpenCode provider URL (and `-Token`) after a restart |

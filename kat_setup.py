@@ -19,6 +19,12 @@ Usage (inside a Kaggle notebook cell):
     !python kat_setup.py --list-models   # what .gguf files are already cached
     !python kat_setup.py --clean         # delete cached .gguf files
     !python kat_setup.py --download URL  # fetch a .gguf (repeatable), size-checked
+    !python kat_setup.py --token sk-...  # custom bearer token (default sk-local)
+
+The server requires `Authorization: Bearer <token>` on every request. The
+token defaults to `sk-local`; pass `--token <value>` to the start command to
+change it. `--status` and `--tunnel-only` must be given the same `--token`
+when you use a custom one, because the local self-test authenticates too.
 
 `--recommended` is the one-command path: it downloads KAT-Coder-V2.5-Dev
 i1-Q5_K_M (24.7 GB) if it is not cached, then serves it at 131072 context with
@@ -109,7 +115,8 @@ WORK_DIR = "/kaggle/temp"
 MODELS_DIR = os.path.join(WORK_DIR, "models")
 SERVER_LOG = os.path.join(WORK_DIR, "server.log")
 TUNNEL_LOG = os.path.join(WORK_DIR, "tunnel.log")
-API_KEY = "sk-local"
+DEFAULT_API_KEY = "sk-local"
+API_KEY = DEFAULT_API_KEY          # overwritten by --token in main()
 ALIAS = "kat-coder-v2.5"
 PORT = 8080
 
@@ -161,6 +168,24 @@ PRESETS = {
 # --------------------------------------------------------------------------- #
 # helpers
 # --------------------------------------------------------------------------- #
+def clean_token(token):
+    """Validate a bearer token before it goes into argv, curl, or printed help.
+
+    The charset deliberately excludes spaces, quotes and shell metacharacters:
+    the token is passed to llama-server and interpolated into single-quoted
+    curl headers, so anything else would break or need escaping.
+    """
+    t = (token or "").strip()
+    if not t:
+        raise SystemExit("--token must not be empty (omit it to use sk-local)")
+    if len(t) > 256 or not re.fullmatch(r"[A-Za-z0-9._~+/=-]+", t):
+        raise SystemExit(
+            "--token must be 1-256 characters from A-Z a-z 0-9 . _ ~ + / = -\n"
+            "(no spaces, quotes, or shell characters)"
+        )
+    return t
+
+
 def sh(cmd, check=False):
     """Run a shell command, return stdout+stderr as text."""
     p = subprocess.run(cmd, shell=True, capture_output=True, text=True)
@@ -763,10 +788,16 @@ def announce(url, alias, preset):
     print(f"  model    : {alias}")
     print(f"  preset   : {preset}  ({PRESETS[preset]['desc']})")
     print(f"  api key  : {API_KEY}")
+    if API_KEY != DEFAULT_API_KEY:
+        print("  note     : custom token in use - pass the same --token to")
+        print("             --status and --tunnel-only")
     print("\n  test from your PC:")
     print(f'    curl.exe -H "Authorization: Bearer {API_KEY}" {url}/v1/models')
     print("\n  point OpenCode at it:")
-    print(f'    .\\update-kat-url.ps1 {url}')
+    if API_KEY == DEFAULT_API_KEY:
+        print(f'    .\\update-kat-url.ps1 {url}')
+    else:
+        print(f'    .\\update-kat-url.ps1 {url} -Token "{API_KEY}"')
     print("=" * 66)
 
 
@@ -926,6 +957,9 @@ def main():
     ap.add_argument("--ctx", type=int, default=None,
                     help=f"context size (default {DEFAULT_CTX})")
     ap.add_argument("--alias", default=ALIAS, help="model name clients must send")
+    ap.add_argument("--token", default=DEFAULT_API_KEY, metavar="TOKEN",
+                    help="bearer token clients must send (default: sk-local); "
+                         "pass the same --token to --status and --tunnel-only")
     ap.add_argument("--preset", choices=sorted(PRESETS), default=None,
                     help="model-family flags (default: kat)")
     ap.add_argument("--recommended", action="store_true",
@@ -967,6 +1001,11 @@ def main():
 
     args = ap.parse_args()
 
+    # --token is process-wide: llama-server's --api-key, the self-test, the
+    # warm-up call and the printed curl/OpenCode instructions all use it.
+    global API_KEY
+    API_KEY = clean_token(args.token)
+
     # /kaggle/temp does not exist on a brand-new session, so create every path
     # before anything (including --status) touches it.
     ensure_dirs(WORK_DIR, MODELS_DIR, args.model_dir)
@@ -1005,6 +1044,8 @@ def main():
             raise SystemExit(
                 f"--tunnel-only: nothing answers on 127.0.0.1:{PORT}.\n"
                 "Start the server first:  !python kat_setup.py --recommended\n"
+                "(if you started it with a custom --token, pass the same\n"
+                "--token here; otherwise the probe gets 401 and looks dead)\n"
                 "(then retry the tunnel alone as often as you need)"
             )
         log("[tunnel] reusing the loaded model - no reload, no download")
