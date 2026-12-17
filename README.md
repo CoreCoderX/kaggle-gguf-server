@@ -33,26 +33,44 @@ T4 x2: **KAT-Coder-V2.5-Dev i1-Q5_K_M, 131072 context, ~50-60 tok/s.**
 
 ### Use your own model
 
-`--recommended` is only a shortcut for KAT. For any other `.gguf`, change the
-last line of the cell:
+`--recommended` is only a shortcut for KAT. To download a different `.gguf`
+fresh and set it up the same way, change the last line of the cell. Example
+with Ornith-1.5-35B-A3B Q6_K (28.51 GB):
 
 ```python
-# file already in the session (uploaded to /kaggle/working, or a dataset)
-subprocess.run(["python", SETUP, "--model", "/kaggle/working/model.gguf"], check=False)
+subprocess.run(["python", SETUP,
+                "--download",
+                "https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF/resolve/main/Ornith-1.5-35B-A3B-Q6_K.gguf",
+                "--model", "/kaggle/temp/models/manual/Ornith-1.5-35B-A3B-Q6_K.gguf",
+                "--ctx", "16384",
+                "--alias", "ornith-1.5-35b"], check=False)
+```
 
-# remote file: a direct URL, not a local path
-subprocess.run(["python", SETUP, "--download",
-                "https://huggingface.co/<user>/<repo>/resolve/main/<file>.gguf"],
-               check=False)
+- The URL must be the direct file link (`.../resolve/main/<file>.gguf`), not
+  the repo page. A browser link such as
+  `https://huggingface.co/AtomicChat/Ornith-1.5-35B-A3B-GGUF?show_file_info=Ornith-1.5-35B-A3B-Q6_K.gguf`
+  is only a page: drop everything from `?`, add `/resolve/main/` after the repo
+  name, and put the filename at the end.
+- `--model` is the exact path `--download` writes to (`<model-dir>/<URL filename>`),
+  so the fresh file is what loads even when other `.gguf` files are cached.
+  Without it, the script serves the **largest** cached `.gguf`.
+- Q6_K is 28.51 GB of weights against 30 GiB of T4 x2 VRAM, so `--ctx` is kept
+  low (16384) and may still run out. The safer quant is Q5_K_M (24.73 GB, same
+  size as the KAT Q5_K_M that runs at 131072): swap `Q6_K` for `Q5_K_M` in both
+  places. If Q6_K still OOMs, add `"--no-kv-offload"` to keep the KV cache in RAM.
+- `--alias` is the model name clients must send; pick a short one. Use
+  `"--preset", "qwen4"` only for Qwen4-family models.
+
+File already in the session (uploaded to `/kaggle/working`, or a dataset mount)
+needs no download:
+
+```python
+subprocess.run(["python", SETUP, "--model", "/kaggle/working/model.gguf"], check=False)
 ```
 
 `--download` accepts one or more direct `.gguf` URLs, checks size and GGUF
 magic bytes (resumes partial files), then carries on with the normal server,
-tunnel and warm-up steps. It serves the **largest** cached `.gguf`; when
-several models are cached, also pass `"--model", "/kaggle/temp/models/manual/<file>.gguf"`
-so the one you just downloaded is the one that loads. Add `"--alias", "my-model"`
-if your client expects a specific name, and lower `"--ctx"` (for example
-`"--ctx", "32768"`) if an unfamiliar model runs out of VRAM on the KV cache.
+tunnel and warm-up steps.
 
 What it does, in order:
 
