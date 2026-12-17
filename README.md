@@ -14,15 +14,15 @@ Create a Kaggle notebook, set **Accelerator -> GPU T4 x2** and
 ```python
 import os, subprocess, urllib.request
 
-SETUP = "/kaggle/temp/kat_setup.py"
+SETUP = "/kaggle/temp/gguf_setup.py"
 os.makedirs("/kaggle/temp", exist_ok=True)
 
 try:
     urllib.request.urlretrieve(
-        "https://raw.githubusercontent.com/CoreCoderX/kaggle-gguf-server/main/kat_setup.py",
+        "https://raw.githubusercontent.com/CoreCoderX/kaggle-gguf-server/main/gguf_setup.py",
         SETUP)
 except Exception as e:
-    raise SystemExit(f"could not fetch kat_setup.py ({e}). "
+    raise SystemExit(f"could not fetch gguf_setup.py ({e}). "
                      "Turn on Settings -> Internet and run the cell again.")
 
 subprocess.run(["python", SETUP, "--recommended"], check=False)
@@ -30,6 +30,29 @@ subprocess.run(["python", SETUP, "--recommended"], check=False)
 
 That is the whole server side. `--recommended` is the configuration measured on
 T4 x2: **KAT-Coder-V2.5-Dev i1-Q5_K_M, 131072 context, ~50-60 tok/s.**
+
+### Use your own model
+
+`--recommended` is only a shortcut for KAT. For any other `.gguf`, change the
+last line of the cell:
+
+```python
+# file already in the session (uploaded to /kaggle/working, or a dataset)
+subprocess.run(["python", SETUP, "--model", "/kaggle/working/model.gguf"], check=False)
+
+# remote file: a direct URL, not a local path
+subprocess.run(["python", SETUP, "--download",
+                "https://huggingface.co/<user>/<repo>/resolve/main/<file>.gguf"],
+               check=False)
+```
+
+`--download` accepts one or more direct `.gguf` URLs, checks size and GGUF
+magic bytes (resumes partial files), then carries on with the normal server,
+tunnel and warm-up steps. It serves the **largest** cached `.gguf`; when
+several models are cached, also pass `"--model", "/kaggle/temp/models/manual/<file>.gguf"`
+so the one you just downloaded is the one that loads. Add `"--alias", "my-model"`
+if your client expects a specific name, and lower `"--ctx"` (for example
+`"--ctx", "32768"`) if an unfamiliar model runs out of VRAM on the KV cache.
 
 What it does, in order:
 
@@ -96,7 +119,7 @@ GGUF model, all layers on GPU, ~40-60 tok/s
 
 ## Is one Python file enough?
 
-Yes. `kat_setup.py` is the whole server side:
+Yes. `gguf_setup.py` is the whole server side:
 
 - downloads the llama.cpp CUDA build and its CUDA 12 runtime libraries
 - links them correctly and verifies the GPU backend before starting
@@ -127,7 +150,7 @@ What it cannot do for you (one-time manual steps, described below):
 
 ### Get the model into the session
 
-There are two ways. `kat_setup.py` finds either one automatically.
+There are two ways. `gguf_setup.py` finds either one automatically.
 
 **Option A - download it in the notebook (fastest to start, no upload).**
 
@@ -153,7 +176,7 @@ print(sz, "OK" if sz == 24729131840 else "WRONG - see note below")
 
 Note the `-f` flag: without it, an HTTP error writes a tiny error page into the
 `.gguf` file and the download looks like it "succeeded". Check the size, always.
-`kat_setup.py --recommended` does the same check plus a `GGUF` magic-byte test.
+`gguf_setup.py --recommended` does the same check plus a `GGUF` magic-byte test.
 
 Filename gotcha: the repo is `...-i1-GGUF` but the **file** inside it is
 `...Dev.i1-Q5_K_M.gguf` - a dot before `i1`, not a hyphen. A wrong filename
@@ -201,7 +224,7 @@ folder is just `kat-model`.
 - Attaches in seconds on every future session, no re-download.
 - Best when you plan to use the notebook more than once.
 
-Search order in `kat_setup.py`: `/kaggle/input/**/*.gguf` first, then
+Search order in `gguf_setup.py`: `/kaggle/input/**/*.gguf` first, then
 `/kaggle/temp/**/*.gguf`. If both exist, the dataset copy wins.
 
 ---
@@ -216,7 +239,7 @@ Every `<...>` has a real value from this setup. Substitute yours where different
 | `<repo>` | HuggingFace GGUF repo | `KAT-Coder-V2.5-Dev-i1-GGUF` |
 | `<file>` | exact `.gguf` filename in the repo | `KAT-Coder-V2.5-Dev.i1-Q5_K_M.gguf` |
 | `<dataset-slug>` | Kaggle dataset folder under `/kaggle/input` | `kat-model` |
-| `<new-url>` | tunnel URL printed by `kat_setup.py` | `https://example-words-here.trycloudflare.com` |
+| `<new-url>` | tunnel URL printed by `gguf_setup.py` | `https://example-words-here.trycloudflare.com` |
 | model alias | name clients send in requests | `kat-coder-v2.5` |
 | API key | value of `--token` (default) or `--token <value>` | `sk-local` |
 
@@ -235,17 +258,17 @@ token gets `401` and looks like a dead server. `--stop` needs no token.
 2. **Settings -> Accelerator -> GPU T4 x2** (not a single T4 - the model will not
    fit on one).
 3. **Settings -> Internet -> On** (needed for the downloads and the tunnel).
-4. Upload `kat_setup.py` into the notebook: drag it into `/kaggle/working`, or
-   paste it into a cell that begins with `%%writefile kat_setup.py`.
+4. Upload `gguf_setup.py` into the notebook: drag it into `/kaggle/working`, or
+   paste it into a cell that begins with `%%writefile gguf_setup.py`.
 
 ---
 
 ## Start
 
-In a notebook cell, after `kat_setup.py` exists (see Quick start):
+In a notebook cell, after `gguf_setup.py` exists (see Quick start):
 
 ```python
-!python kat_setup.py --recommended
+!python gguf_setup.py --recommended
 ```
 
 Drop `--recommended` to serve whatever `.gguf` is already cached instead
@@ -294,23 +317,23 @@ is running. If the date is not today, it is stale.
 ### Useful flags
 
 ```python
-!python kat_setup.py --recommended         # everything: proven model + config
-!python kat_setup.py --status              # processes, GPU, log tail, tunnel URL
-!python kat_setup.py --stop                # stop server + tunnel
-!python kat_setup.py --tunnel-only         # new tunnel URL, model stays loaded
-!python kat_setup.py --ctx 16384           # smaller context (more headroom)
-!python kat_setup.py --no-kv-offload       # KV cache in RAM, for huge contexts
-!python kat_setup.py --model /kaggle/input/kat-model/KAT-Coder-V2.5-Dev.i1-Q5_K_M.gguf
-!python kat_setup.py --model /kaggle/temp/models/manual/KAT-Coder-V2.5-Dev.i1-Q5_K_M.gguf
-!python kat_setup.py --alias my-model      # if your client expects another name
-!python kat_setup.py --recommended --token "sk-your-secret-token"   # custom bearer token
+!python gguf_setup.py --recommended         # everything: proven model + config
+!python gguf_setup.py --status              # processes, GPU, log tail, tunnel URL
+!python gguf_setup.py --stop                # stop server + tunnel
+!python gguf_setup.py --tunnel-only         # new tunnel URL, model stays loaded
+!python gguf_setup.py --ctx 16384           # smaller context (more headroom)
+!python gguf_setup.py --no-kv-offload       # KV cache in RAM, for huge contexts
+!python gguf_setup.py --model /kaggle/input/kat-model/KAT-Coder-V2.5-Dev.i1-Q5_K_M.gguf
+!python gguf_setup.py --model /kaggle/temp/models/manual/KAT-Coder-V2.5-Dev.i1-Q5_K_M.gguf
+!python gguf_setup.py --alias my-model      # if your client expects another name
+!python gguf_setup.py --recommended --token "sk-your-secret-token"   # custom bearer token
 
-!python kat_setup.py --list-models         # what .gguf files are cached
-!python kat_setup.py --clean               # delete every cached .gguf (keeps the build)
-!python kat_setup.py --recommended --no-warmup   # start faster, first reply slower
-!python kat_setup.py --preset qwen4        # Qwen4-35B-A3B flags (see below)
-!python kat_setup.py --download <url>      # fetch a .gguf, size-checked
-!python kat_setup.py --lora adapter.gguf:0.75
+!python gguf_setup.py --list-models         # what .gguf files are cached
+!python gguf_setup.py --clean               # delete every cached .gguf (keeps the build)
+!python gguf_setup.py --recommended --no-warmup   # start faster, first reply slower
+!python gguf_setup.py --preset qwen4        # Qwen4-35B-A3B flags (see below)
+!python gguf_setup.py --download <url>      # fetch a .gguf, size-checked
+!python gguf_setup.py --lora adapter.gguf:0.75
 ```
 
 ---
@@ -350,7 +373,7 @@ Community reports put this at **40+ tok/s at 262k context on dual T4**. If VRAM
 is still tight, move routed experts to RAM too:
 
 ```python
-!python kat_setup.py --preset qwen4 \
+!python gguf_setup.py --preset qwen4 \
     --model /kaggle/temp/models/qwen4/q4.gguf \
     --ctx 131072 --n-cpu-moe 20 --moe-cache-mib 8192
 ```
@@ -364,7 +387,7 @@ Notes worth knowing before you spend the download:
   harnesses. A LoRA fine-tune with a measured loop-rate reduction exists:
 
   ```python
-  !python kat_setup.py --preset qwen4 --lora adapter.gguf:0.75
+  !python gguf_setup.py --preset qwen4 --lora adapter.gguf:0.75
   ```
 
 - Kaggle gives ~30 GB RAM. Keep `--ctx` at 65536-131072, not 262144.
@@ -375,7 +398,7 @@ If you just want the best Qwen4 you can get on 2 x T4 for coding agents, use
 this and change nothing else:
 
 ```python
-!python kat_setup.py --preset qwen4 --ctx 65536 --reasoning-budget 32768 \
+!python gguf_setup.py --preset qwen4 --ctx 65536 --reasoning-budget 32768 \
     --model /kaggle/temp/models/manual/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
     --lora /kaggle/temp/models/manual/Qwen4-35B-A3B-Pi-Hermes-Concise-LoRA-v3-f16.gguf:0.75
 ```
@@ -431,7 +454,7 @@ a different KAT build cached, point `--model` at it explicitly - with several
 load a model you did not expect. `--list-models` shows everything that is cached.
 
 ```python
-!python kat_setup.py \
+!python gguf_setup.py \
     --model /kaggle/temp/models/other-model.gguf --ctx 131072
 ```
 
@@ -445,7 +468,7 @@ load a model you did not expect. `--list-models` shows everything that is cached
 This is the important one: GPU hours are consumed while the notebook runs,
 whether or not you are using it. Stop the session when you finish working.
 
-`!python kat_setup.py --stop` only stops the server and tunnel inside a running
+`!python gguf_setup.py --stop` only stops the server and tunnel inside a running
 session. It does not stop the session or the GPU billing.
 
 ---
@@ -457,7 +480,7 @@ Every restart is the same three steps:
 | Step | Where | Do |
 |---|---|---|
 | 1 | Kaggle | Start Session |
-| 2 | Notebook cell | `!python kat_setup.py --recommended` |
+| 2 | Notebook cell | `!python gguf_setup.py --recommended` |
 | 3 | Your PC | point OpenCode at the new URL |
 
 Quick tunnel URLs change on every restart. Use the helper with the URL the
@@ -516,7 +539,7 @@ One JSON model list means the whole chain works.
 First, always:
 
 ```python
-!python kat_setup.py --status
+!python gguf_setup.py --status
 ```
 
 ### `429` / `Tunnelstore request failed` (quick-tunnel rate limit)
@@ -529,7 +552,7 @@ already answering. If it still gives up:
 
 ```python
 # the model is loaded and running - do NOT restart the session
-!python kat_setup.py --tunnel-only
+!python gguf_setup.py --tunnel-only
 ```
 
 `--tunnel-only` makes a fresh tunnel URL without reloading the 24.7 GB model, so
@@ -589,7 +612,7 @@ then run that named tunnel against `http://127.0.0.1:8080`.
 - The quick tunnel is a **public URL**. Your only protection is the bearer
   token (`--token`, default `sk-local`). Set a long random value for anything
   beyond a throwaway demo:
-  `!python kat_setup.py --recommended --token "$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"`
+  `!python gguf_setup.py --recommended --token "$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"`
   and pass the same `--token` to `--status`, `--tunnel-only`, and
   `update-kat-url.ps1 -Token`.
 - `--token` is visible in `ps` output on the notebook host (it becomes
@@ -605,6 +628,6 @@ then run that named tunnel against `http://127.0.0.1:8080`.
 
 | File | Purpose |
 |---|---|
-| `kat_setup.py` | Start / stop / status script (this folder) |
+| `gguf_setup.py` | Start / stop / status script (this folder) |
 | `README.md` | This document |
 | `update-kat-url.ps1` | Rewrites the OpenCode provider URL (and `-Token`) after a restart |

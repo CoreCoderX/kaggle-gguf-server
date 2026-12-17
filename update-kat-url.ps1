@@ -7,7 +7,7 @@
 #
 # Accepts the base URL with or without a trailing /v1.
 # -Token is optional and defaults to sk-local; pass the same value you gave
-# kat_setup.py --token so the OpenCode config and the live check match.
+# gguf_setup.py --token so the OpenCode config and the live check match.
 
 param(
     [Parameter(Mandatory = $true, Position = 0)]

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-kat_setup.py
+gguf_setup.py
 ============
 
 Run a GGUF model with llama.cpp + CUDA on a Kaggle T4x2 notebook and expose it
@@ -9,17 +9,17 @@ can use it.
 
 Usage (inside a Kaggle notebook cell):
 
-    !python kat_setup.py --recommended   # do everything: proven config + model
-    !python kat_setup.py                 # KAT / Qwen3.6-class coder, ctx 131072
-    !python kat_setup.py --status        # is it running? GPU in use?
-    !python kat_setup.py --stop          # stop server + tunnel
-    !python kat_setup.py --tunnel-only   # new tunnel URL, model stays loaded
-    !python kat_setup.py --ctx 32768     # smaller context if you hit OOM
-    !python kat_setup.py --preset qwen4  # Qwen4-35B-A3B (sparse MoE + engram)
-    !python kat_setup.py --list-models   # what .gguf files are already cached
-    !python kat_setup.py --clean         # delete cached .gguf files
-    !python kat_setup.py --download URL  # fetch a .gguf (repeatable), size-checked
-    !python kat_setup.py --token sk-...  # custom bearer token (default sk-local)
+    !python gguf_setup.py --recommended   # do everything: proven config + model
+    !python gguf_setup.py                 # KAT / Qwen3.6-class coder, ctx 131072
+    !python gguf_setup.py --status        # is it running? GPU in use?
+    !python gguf_setup.py --stop          # stop server + tunnel
+    !python gguf_setup.py --tunnel-only   # new tunnel URL, model stays loaded
+    !python gguf_setup.py --ctx 32768     # smaller context if you hit OOM
+    !python gguf_setup.py --preset qwen4  # Qwen4-35B-A3B (sparse MoE + engram)
+    !python gguf_setup.py --list-models   # what .gguf files are already cached
+    !python gguf_setup.py --clean         # delete cached .gguf files
+    !python gguf_setup.py --download URL  # fetch a .gguf (repeatable), size-checked
+    !python gguf_setup.py --token sk-...  # custom bearer token (default sk-local)
 
 The server requires `Authorization: Bearer <token>` on every request. The
 token defaults to `sk-local`; pass `--token <value>` to the start command to
@@ -870,7 +870,7 @@ def start_tunnel(attempts=4):
             "\n"
             "The model is loaded and running - do NOT restart the session.\n"
             "Just retry the tunnel alone:\n"
-            "    !python kat_setup.py --tunnel-only\n"
+            "    !python gguf_setup.py --tunnel-only\n"
             "\n"
             "If you cannot wait: use a named tunnel (needs a Cloudflare account)\n"
             "    cloudflared tunnel login\n"
@@ -911,7 +911,7 @@ def cmd_status():
     ).strip()
     print(f"local /v1/models: HTTP {code}" + ("  (alive)" if code == "200" else "  (dead)"))
     if code != "200":
-        print("  start it with:  !python kat_setup.py --recommended")
+        print("  start it with:  !python gguf_setup.py --recommended")
 
 
 def cmd_clean():
@@ -1043,7 +1043,7 @@ def main():
         if not local_models_ok():
             raise SystemExit(
                 f"--tunnel-only: nothing answers on 127.0.0.1:{PORT}.\n"
-                "Start the server first:  !python kat_setup.py --recommended\n"
+                "Start the server first:  !python gguf_setup.py --recommended\n"
                 "(if you started it with a custom --token, pass the same\n"
                 "--token here; otherwise the probe gets 401 and looks dead)\n"
                 "(then retry the tunnel alone as often as you need)"
